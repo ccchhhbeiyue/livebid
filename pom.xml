@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>4.0.6</version>
+        <relativePath/> <!-- 从仓库解析，不去上级目录找 -->
+    </parent>
+
+    <groupId>com.chaos</groupId>
+    <artifactId>livebid</artifactId>
+    <version>0.0.1-SNAPSHOT</version>
+    <!-- pom 打包 = 本模块不产出 jar，只负责聚合子模块 + 统一版本 -->
+    <packaging>pom</packaging>
+
+    <name>livebid</name>
+    <description>直播竞拍系统 · 模块化单体</description>
+
+    <!-- 列出顺序不重要：Maven 的 Reactor 会按模块间依赖关系自动排出真实构建次序 -->
+    <modules>
+        <module>livebid-common</module>
+        <module>livebid-api</module>
+        <module>livebid-user</module>
+        <module>livebid-room</module>
+        <module>livebid-auction</module>
+        <module>livebid-order</module>
+        <module>livebid-notify</module>
+        <module>livebid-app</module>
+    </modules>
+
+    <properties>
+        <java.version>21</java.version>
+        <!-- Boot BOM 不托管 MyBatis，版本集中在这里改一处即可 -->
+        <mybatis-starter.version>4.0.1</mybatis-starter.version>
+    </properties>
+
+    <!--
+      dependencyManagement 只锁版本、不引入依赖，子模块声明时可省略 version。
+      绝不把依赖直接写进父 pom 的 <dependencies>：那会被所有子模块无条件继承，
+      导致 livebid-common 这种不碰数据库的纯工具模块也被塞进 JDBC 驱动和 Redis 客户端。
+    -->
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.mybatis.spring.boot</groupId>
+                <artifactId>mybatis-spring-boot-starter</artifactId>
+                <version>${mybatis-starter.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.mybatis.spring.boot</groupId>
+                <artifactId>mybatis-spring-boot-starter-test</artifactId>
+                <version>${mybatis-starter.version}</version>
+            </dependency>
+
+            <!-- 模块间依赖也走这里，避免各模块版本各自漂移 -->
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-common</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-auction</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-api</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-user</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-room</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-order</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-notify</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <build>
+        <!--
+          pluginManagement 同理：只配置、不启用。
+          子模块必须在自己的 <build><plugins> 里声明该插件，配置才会真正生效。
+        -->
+        <pluginManagement>
+            <plugins>
+                <!--
+                  Lombok 是编译期注解处理器。JDK 21 下必须显式声明 processor path，
+                  否则 @Data 生成的 getter/setter 全部消失，报一堆「找不到符号」。
+                  放这里让所有子模块共享，不用每个模块抄一遍。
+                -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-compiler-plugin</artifactId>
+                    <configuration>
+                        <annotationProcessorPaths>
+                            <path>
+                                <groupId>org.projectlombok</groupId>
+                                <artifactId>lombok</artifactId>
+                                <version>${lombok.version}</version>
+                            </path>
+                        </annotationProcessorPaths>
+                    </configuration>
+                </plugin>
+
+                <!--
+                  只有启动模块会声明这个插件（见 livebid-app/pom.xml）。
+                  它做的事是 repackage：把普通 jar 重打成可执行 fat jar 并写入 Main-Class。
+                  放在父 pom 会让所有模块都尝试重打包，common 这类没有启动类的模块会直接构建失败。
+                -->
+                <plugin>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-maven-plugin</artifactId>
+                    <configuration>
+                        <excludes>
+                            <!-- Lombok 只在编译期需要，不该进最终 jar -->
+                            <exclude>
+                                <groupId>org.projectlombok</groupId>
+                                <artifactId>lombok</artifactId>
+                            </exclude>
+                        </excludes>
+                    </configuration>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+    </build>
+
+</project>

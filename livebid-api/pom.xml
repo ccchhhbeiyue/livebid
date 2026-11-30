@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.chaos</groupId>
+        <artifactId>livebid</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>livebid-api</artifactId>
+    <name>livebid-api</name>
+    <description>模块间契约：跨域接口、DTO、领域事件定义（零实现）</description>
+
+    <!--
+      ★ 本模块的依赖规则是整个骨架里最严格的一条：
+        只许依赖 livebid-common，绝不许依赖任何业务模块。
+
+      原因：依赖是传递的。如果 api 依赖了 livebid-auction，
+      那么每个依赖 api 的模块（room、order、notify…）都会传递依赖到 auction，
+      "业务模块之间禁止互相依赖"这条约束当场失效，而且失效得毫无声息 ——
+      pom 里看起来谁都没直接依赖 auction，实际人人都依赖了。
+
+      阶段4 拆微服务时，本模块的接口一对一换成 Feign Client、
+      事件定义一对一换成 MQ 消息契约，业务代码不动。
+    -->
+    <dependencies>
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-common</artifactId>
+        </dependency>
+
+        <!-- DTO 上的 @JsonFormat 等序列化注解 -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-annotations</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+</project>

@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.chaos</groupId>
+        <artifactId>livebid</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>livebid-common</artifactId>
+    <name>livebid-common</name>
+    <description>跨模块共用：统一返回体、业务码、全局异常、配置守卫、工具类</description>
+
+    <!--
+      本模块是所有模块的依赖底座，所以刻意保持"薄"：
+      不引 spring-boot-starter（会顺带拖进 logback、snakeyaml、autoconfigure 等运行期实现），
+      只声明编译真正需要的 API。日志实现、Web 容器这些都由启动模块 livebid-app 决定。
+      底层模块带上具体实现，等于替所有上层做了技术选型，将来想换就换不动了。
+    -->
+    <dependencies>
+        <!-- @Component / @Service 等 stereotype 注解；同时传递引入 spring-core（Environment 在这里） -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-context</artifactId>
+        </dependency>
+
+        <!--
+          @PostConstruct / @Resource 所在的包。
+          必须显式声明：spring-context 对它是 optional 依赖，不会传递过来，
+          漏了会报 "package jakarta.annotation does not exist"。
+        -->
+        <dependency>
+            <groupId>jakarta.annotation</groupId>
+            <artifactId>jakarta.annotation-api</artifactId>
+        </dependency>
+
+        <!-- @Slf4j 生成的代码要引用 org.slf4j.Logger，编译期必须在 classpath 上 -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+    <!-- 注意：这里不声明 spring-boot-maven-plugin。
+         common 是普通 library jar，不需要也不应该被 repackage 成可执行 fat jar。 -->
+
+</project>

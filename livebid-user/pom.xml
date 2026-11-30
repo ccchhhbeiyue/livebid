@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.chaos</groupId>
+        <artifactId>livebid</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>livebid-user</artifactId>
+    <name>livebid-user</name>
+    <description>用户域：注册登录、角色、信用分</description>
+
+    <!--
+      当前只有实体，所以只声明实体编译需要的两项。
+      刻意不提前引 mybatis / spring-web / common —— 依赖应当跟着代码长出来，
+      而不是"先都加上以后肯定要用"。多余依赖的代价是隐蔽的：
+      它让本模块的 classpath 看起来什么都能 import，边界约束就形同虚设。
+      阶段1-1 写注册登录时会补上 mybatis-spring-boot-starter、spring-web、livebid-common。
+    -->
+    <dependencies>
+        <!-- 实体上的 @JsonFormat / @JsonIgnore -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-annotations</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+</project>

@@ -1,0 +1,154 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+  namespace 必须是 Mapper 接口的全限定名，MyBatis 靠它把 XML 语句绑定到接口方法。
+  写错不会编译失败，只会在启动时报 "Invalid bound statement (not found)" ——
+  这个报错九成来自 namespace 拼写或 mapper-locations 没扫到，先查这两处。
+-->
+<mapper namespace="com.chaos.livebid.auction.mapper.AuctionGoodsMapper">
+
+    <!--
+      列清单抽成片段复用。为什么手写而不是 select *：
+      1. select * 会把后加的 TEXT/BLOB 大列一起拖进列表查询（detail 就是大列），带宽与内存白烧；
+      2. 列顺序变化时位置映射会静默错位，显式列名不受影响；
+      3. 覆盖索引失效 —— 这是本系统最需要提防的一条，见 selectByRoomId 下方注释。
+    -->
+    <sql id="baseColumns">
+        goods_id, room_id, seller_id, goods_name, goods_img, status,
+        start_price, step_price, fixed_price, current_price,
+        top_user_id, top_bid_time, bid_count, duration_seconds,
+        planned_start_time, planned_end_time, actual_start_time, actual_end_time,
+        extend_count, version, create_time, update_time
+    </sql>
+
+    <!--
+      大列单独拆成一个片段，只给详情查询拼接。
+
+      为什么不能像之前那样让 selectById 也用 baseColumns：
+      上一轮真实踩过 —— 商家 PUT 写进了 detail，GET 详情却回来 detail:null，
+      因为列表和详情共用了一份“刻意不含 detail”的列清单。
+      “列表不拖大 TEXT”是对的，“详情不返回大 TEXT”是错的：
+      详情接口存在的唯一理由就是取那些列表不值得取的东西。
+      窄/宽查询分离的正确形态是**两套列清单**，不是“一套清单共用到底”。
+      共用一份看起来更 DRY，但它把两个语义不同的查询绑成了一个，
+      以后改一个就静静弄坏另一个 —— 这类重复比不同步更危险。
+    -->
+    <sql id="blobColumns">detail</sql>
+
+    <!--
+      新增拍品。
+      useGeneratedKeys + keyProperty：把 MySQL 自增主键回填到入参对象的 goodsId 上，
+      这样 service 层 insert 之后立刻能拿到 ID 返回给前端（POST 应返回新建资源，见阶段0-4）。
+      不回填的话就得再查一次 LAST_INSERT_ID()，多一次往返且在连接池复用下容易取错。
+
+      detail 列现在一起插。旧版刻意不插它，理由是"图文详情走后续独立接口"，
+      但那个接口从未存在，于是请求体里的 detail 在 POST 时被静默丢弃 ——
+      客户端传了详情、收到 200、库里却是 NULL。
+      这是最坏的一类 bug：没有任何报错，只有数据不见了。
+      教训：**接口契约里出现的字段，就必须被真正持久化**；
+      要么补上，要么从契约里删掉，不能留着让它悄悄失效。
+      把 TEXT 从写操作里分出去的原始动机（避免"只改价格"也拖上大字段）属于
+      UPDATE 的场景，已由 updateEditableBySeller 与详情/列表两套列清单体现。
+
+      current_price 必须显式插（该列 NOT NULL 且无默认值），值由 service 层设为 start_price。
+    -->
+    <insert id="insert" parameterType="com.chaos.livebid.auction.entity.AuctionGoods"
+            useGeneratedKeys="true" keyProperty="goodsId">
+        INSERT INTO auction_goods (room_id, seller_id, goods_name, goods_img, detail, status,
+                                   start_price, step_price, fixed_price, current_price,
+                                   duration_seconds)
+        VALUES (#{roomId}, #{sellerId}, #{goodsName}, #{goodsImg}, #{detail}, #{status},
+                #{startPrice}, #{stepPrice}, #{fixedPrice}, #{currentPrice},
+                #{durationSeconds})
+    </insert>
+
+    <!--
+      状态守卫写在 WHERE 里，而不是交给 service 先查后判：
+      check-then-act 存在窗口，拍品可能刚查完就被别的请求开拍，
+      然后这条 DELETE 把一个正在竞拍的拍品删掉了（它的出价流水随之找不到主体）。
+      带条件的单语句写操作，判定与动作处于同一个行锁临界区内，天然安全。
+    -->
+    <delete id="deleteIfNotStarted" parameterType="java.lang.Long">
+        DELETE FROM auction_goods
+        WHERE goods_id = #{goodsId}
+          AND status = 0
+    </delete>
+
+    <!--
+      这里有一个容易被 <if> 便利性掩盖的语义问题，值得停下来想：
+
+      如果用 <set><if test="fixedPrice != null">fixed_price=#{fixedPrice},</if></set>，
+      那么"商家想把一口价取消掉（设为 null）"和"商家这次没碰一口价"两种意图
+      在 SQL 层完全无法区分 —— 传 null 就是什么都不做，永远清不掉。
+      这个 bug 在实际项目里出现频率极高，而且测试用例通常只测"改值"不测"置空"。
+
+      所以本方法采用全量更新：语义就是 PUT（整体替换资源表示），
+      未列出的 status/current_price/top_user_id 属于竞拍引擎职权，商家改不到，
+      这正是接口字段白名单在 SQL 层的落法。
+      想做 PATCH（部分更新）需要另开一个方法并显式接收"要清空哪些字段"的列表，
+      不能靠 null 兼职表达两种含义。
+
+      乐观锁：WHERE 里带 version，SET 里 version+1。
+      返回 0 表示版本冲突（有人同时改了），service 层据此提示重试，
+      而不是静默覆盖别人的修改 —— 这就是"丢失更新"问题的最小可用解法。
+    -->
+    <update id="updateEditableBySeller" parameterType="com.chaos.livebid.auction.entity.AuctionGoods">
+        UPDATE auction_goods
+        SET goods_name      = #{goodsName},
+            goods_img       = #{goodsImg},
+            detail          = #{detail},
+            start_price     = #{startPrice},
+            step_price      = #{stepPrice},
+            fixed_price     = #{fixedPrice},
+            duration_seconds = #{durationSeconds},
+            version         = version + 1
+        WHERE goods_id = #{goodsId}
+          AND version = #{version}
+          AND status = 0
+    </update>
+
+    <!--
+      详情查询（点查）：比列表多带上 blobColumns。
+      点查一次只取一行，多一个 TEXT 列的成本可以忽略；
+      列表一次取 N 行，这个成本就会被乘以 N —— 所以两边必须分开。
+    -->
+    <select id="selectById" parameterType="java.lang.Long"
+            resultType="com.chaos.livebid.auction.entity.AuctionGoods">
+        SELECT
+        <include refid="baseColumns"/>,
+        <include refid="blobColumns"/>
+        FROM auction_goods
+        WHERE goods_id = #{goodsId}
+    </select>
+
+    <!--
+      按房间查拍品列表。status 传 null 表示查全部。
+
+      为什么用 <where> 而不是手写 "WHERE 1=1"：
+      <where> 会在条件全为空时整个去掉 WHERE 关键字，而 "WHERE 1=1" 是
+      把拼写负担转嫁给读代码的人，两种写法的实际差异在于前者不会被复制粘贴出漏 AND。
+
+      索引提示：本查询走 idx_room_status (room_id, status)。
+      因为 SELECT 里带了大量非索引列，MySQL 必然要回表，所以这个查询
+      不是覆盖索引查询。阶段2 压测如果发现它是热点：
+      注意本查询**不**返回 detail（见 blobColumns 注释），
+      前端列表卡片不需要图文详情，需要时再按 goodsId 点详情接口。
+      解法是列表接口只 SELECT 少量展示列（窄查询）+ 详情接口按 ID 取全量（点查），
+      而不是给整个宽表加一堆冗余索引 —— 索引是有写放大代价的。
+    -->
+    <select id="selectByRoomId" resultType="com.chaos.livebid.auction.entity.AuctionGoods">
+        SELECT
+        <include refid="baseColumns"/>
+        FROM auction_goods
+        <where>
+            room_id = #{roomId}
+            <if test="status != null">
+                AND status = #{status}
+            </if>
+        </where>
+        ORDER BY create_time DESC
+    </select>
+
+</mapper>

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.chaos</groupId>
+        <artifactId>livebid</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>livebid-notify</artifactId>
+    <name>livebid-notify</name>
+    <description>通知域：订阅领域事件，投递站内信 / WebSocket 推送 / 平台消息</description>
+
+    <!--
+      当前只有一个 package-info.java 说明本模块职责，没有任何实现，所以零依赖。
+      这不是偷懒：一个空模块带上"以后肯定用得到"的依赖，
+      等于在最还没想清楚的地方先做了技术选型。
+
+      阶段1-5（WebSocket 通道）或 1-7（成交通知）落地时会补：
+      livebid-common、livebid-api（订阅事件定义）、spring-websocket / spring-context。
+      注意本模块只消费事件、不被业务模块调用，所以没有任何模块会依赖它 ——
+      只有 livebid-app 依赖它以便把它的 Bean 装配进容器。
+    -->
+
+</project>

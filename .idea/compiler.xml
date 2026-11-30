@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="CompilerConfiguration">
+    <annotationProcessing>
+      <profile default="true" name="Default" enabled="true" />
+      <profile name="Annotation profile for livebid" enabled="true">
+        <sourceOutputDir name="target/generated-sources/annotations" />
+        <sourceTestOutputDir name="target/generated-test-sources/test-annotations" />
+        <outputRelativeToContentRoot value="true" />
+        <processorPath useClasspath="false">
+          <entry name="D:/Users/airsir/.m2/repository/org/projectlombok/lombok/1.18.46/lombok-1.18.46.jar" />
+        </processorPath>
+        <module name="livebid-common" />
+        <module name="livebid-order" />
+        <module name="livebid-app" />
+        <module name="livebid-user" />
+        <module name="livebid-room" />
+        <module name="livebid-notify" />
+        <module name="livebid-auction" />
+        <module name="livebid-api" />
+      </profile>
+    </annotationProcessing>
+    <bytecodeTargetLevel target="11" />
+  </component>
+  <component name="JavacSettings">
+    <option name="ADDITIONAL_OPTIONS_OVERRIDE">
+      <module name="livebid" options="" />
+      <module name="livebid-api" options="-parameters" />
+      <module name="livebid-app" options="-parameters" />
+      <module name="livebid-auction" options="-parameters" />
+      <module name="livebid-common" options="-parameters" />
+      <module name="livebid-notify" options="-parameters" />
+      <module name="livebid-order" options="-parameters" />
+      <module name="livebid-room" options="-parameters" />
+      <module name="livebid-user" options="-parameters" />
+    </option>
+  </component>
+</project>

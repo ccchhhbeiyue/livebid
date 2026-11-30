@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.chaos</groupId>
+        <artifactId>livebid</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>livebid-auction</artifactId>
+    <name>livebid-auction</name>
+    <description>竞拍域：拍品管理、出价、延时落锤、防绝杀顺延</description>
+
+    <!--
+      业务模块的依赖原则：只声明「编译时真正需要的 API」，不引运行期实现。
+      Web 容器（Tomcat）、日志实现（Logback）、JSON 序列化运行时都由启动模块 livebid-app 决定。
+      如果这里图省事引 spring-boot-starter-webmvc，6 个模块就会各带一份 Tomcat，
+      将来想把某个模块换成 WebFlux 或去掉 HTTP 层时会发现自己被依赖锁死了。
+    -->
+    <dependencies>
+        <!-- 统一返回体 Result、结果码契约 ResultCode、业务异常 BusinessException 均在这里 -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-common</artifactId>
+        </dependency>
+
+        <!--
+          只提供 @RestController / @RequestMapping / @RequestBody / @PathVariable / @RequestParam
+          这些注解，不含 Tomcat 与 MVC 运行时。
+        -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-web</artifactId>
+        </dependency>
+
+        <!--
+          DTO 上的 @NotNull / @NotBlank / @Size / @DecimalMin / @Digits 等约束注解。
+          只引 API、不引实现（Hibernate Validator）：实现只需在运行时存在一份，
+          由 livebid-app 的 spring-boot-starter-validation 提供。
+          业务模块带上实现等于替所有上层做技术选型 ——
+          与上面"引 spring-web 而非 starter-webmvc"是同一条原则。
+          版本由 spring-boot-dependencies BOM 托管，不写死。
+        -->
+        <dependency>
+            <groupId>jakarta.validation</groupId>
+            <artifactId>jakarta.validation-api</artifactId>
+        </dependency>
+
+        <!--
+          @Mapper / @Param 来自 MyBatis；同时传递引入 spring-context（@Service 在这里）与 slf4j-api。
+          本模块拥有自己的持久化实现，所以由它自己声明，不靠 app 传递下来 ——
+          「谁用谁声明」，否则一旦 app 的依赖调整，本模块会莫名其妙编译不过。
+        -->
+        <dependency>
+            <groupId>org.mybatis.spring.boot</groupId>
+            <artifactId>mybatis-spring-boot-starter</artifactId>
+        </dependency>
+
+        <!-- 实体上的 @JsonFormat（LocalDateTime 序列化格式）需要它，编译期必须在 classpath 上 -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-annotations</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+    <!--
+      不声明 spring-boot-maven-plugin：本模块是被 app 依赖的 library jar，不是可执行程序。
+
+      本模块的 mapper XML 放在自己的 src/main/resources/mapper/ 下，跟着代码走。
+      这依赖 application.yml 里 mapper-locations 的 classpath*: 前缀（星号不可省）：
+      classpath:  只扫第一个匹配的资源根，本 jar 里的 XML 会被静默忽略，
+                  故障表现是启动后调用接口才报 Invalid bound statement (not found)；
+      classpath*: 扫所有 jar。这是多模块下 MyBatis 最高频的坑。
+    -->
+
+</project>
