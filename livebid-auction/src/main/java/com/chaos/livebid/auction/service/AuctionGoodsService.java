@@ -1,9 +1,9 @@
 package com.chaos.livebid.auction.service;
 
+import com.chaos.livebid.auction.dto.AuctionGoodsPageQuery;
 import com.chaos.livebid.auction.dto.AuctionGoodsSaveRequest;
 import com.chaos.livebid.auction.entity.AuctionGoods;
-
-import java.util.List;
+import com.chaos.livebid.common.api.PageResult;
 
 public interface AuctionGoodsService {
 
@@ -36,5 +36,18 @@ public interface AuctionGoodsService {
 
     AuctionGoods getById(Long goodsId);
 
-    List<AuctionGoods> listByRoom(Long roomId, Integer status);
+    /**
+     * 分页查该房间下的拍品。
+     * <p>
+     * 【方法名为什么从 listByRoom 改成 pageByRoom】
+     * 返回类型已从 {@code List} 变成 {@code PageResult}，方法名必须跟着承诺这个变化。
+     * 叫 list 会让调用方以为拿到的是全量结果，而它实际只是其中一页 ——
+     * 这类误解会直接写成 bug（比如拿分页结果去做全量统计）。
+     * <p>
+     * 【入参为什么是查询对象而不是 (Long roomId, Integer status, int pageNum, int pageSize)】
+     * 四个参数还能忍，但查询条件一定会变多（阶段1-2 会加关键字、价格区间、排序字段）。
+     * 每加一个条件就要改接口、改实现、改调用方三处签名，
+     * 而查询对象只需在类上加一个字段。参数列表长度是接口稳定性的直接指标。
+     */
+    PageResult<AuctionGoods> pageByRoom(AuctionGoodsPageQuery query);
 }

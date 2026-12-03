@@ -1,14 +1,14 @@
 package com.chaos.livebid.auction.controller;
 
+import com.chaos.livebid.auction.dto.AuctionGoodsPageQuery;
 import com.chaos.livebid.auction.dto.AuctionGoodsSaveRequest;
 import com.chaos.livebid.auction.entity.AuctionGoods;
 import com.chaos.livebid.auction.service.AuctionGoodsService;
+import com.chaos.livebid.common.api.PageResult;
 import com.chaos.livebid.common.api.Result;
 import jakarta.validation.Valid;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.*;
-
-import java.util.List;
 
 @Slf4j
 @RestController
@@ -90,18 +90,30 @@ public class AuctionGoodsController {
     }
 
     /**
-     * 按房间查拍品列表，status 可选。
+     * 分页查该房间下的拍品列表。
+     * <pre>{@code GET /goods?roomId=1&status=0&pageNum=2&pageSize=20}</pre>
+     * 上一次改这个接口时留下的注释是："当需要表达更复杂的筛选时，正解是引入
+     * 显式的查询对象，而不是把可选参数堆到七个" —— 本方法就是那个承诺的兑现：
+     * 四个输入（roomId / status / pageNum / pageSize）已经收进一个类型了。
      * <p>
-     * 注意：status 不传 == 查全部，传 0 == 只查未开始。
-     * 这里"缺省即不过滤"是刻意选择，因为前端首屏要一次拿到全部拍品卡片自己分组；
-     * 但要清楚它的另一面：无法表达"我要 status 为 NULL 的记录"。
-     * 当这两种需求同时存在时，正解是引入显式的查询对象（statusIn=[0,1] 之类），
-     * 而不是把可选参数堆到七个。阶段1-2 房间接口会有这个改造。
+     * 【入参没有 @RequestBody，也没有 @RequestParam】
+     * 不加任何注解的 POJO 参数会被 Spring 当作 {@code @ModelAttribute}，
+     * 按名字把 URL 查询参数绑定到 setter。GET 的条件只能走 URL：
+     * HTTP 语义上 GET 的 body 属无定义行为，部分代理与网关会直接丢弃它。
+     * <p>
+     * 【@Valid 在这里拦的是 BindException】
+     * 与 POST 的 @RequestBody 场景不同（那里抛 MethodArgumentNotValidException）。
+     * 两者已在全局处理器里都映射为 400/40000，所以 pageSize=1000 与 roomId 缺失
+     * 对外表现一致。但异常类型不同意味着：新增其他绑定方式时要确认对应异常已被登记，
+     * 否则会被兜底的 Exception handler 变成 500（阶段0-4 的坑）。
+     * <p>
+     * 【返回 Result&lt;PageResult&lt;T&gt;&gt; 而不是 Result&lt;List&lt;T&gt;&gt;】
+     * 旧的 List 返回值让前端无从知道"还有没有下一页"，
+     * 只能一直翻到某次返回空数组为止 —— 那意味着永远要多发一次请求。
+     * 现在 total 与 pages 随数据一起下发，分页控件能直接渲染。
      */
     @GetMapping
-    public Result<List<AuctionGoods>> listByRoom(@RequestParam Long roomId,
-                                                 @RequestParam(required = false) Integer status) {
-        List<AuctionGoods> list = auctionGoodsService.listByRoom(roomId, status);
-        return Result.success(list);
+    public Result<PageResult<AuctionGoods>> pageByRoom(@Valid AuctionGoodsPageQuery query) {
+        return Result.success(auctionGoodsService.pageByRoom(query));
     }
 }

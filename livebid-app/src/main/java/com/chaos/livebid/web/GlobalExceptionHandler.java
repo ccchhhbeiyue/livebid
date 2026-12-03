@@ -105,7 +105,18 @@ public class GlobalExceptionHandler {
 
     /**
      * 方法级参数校验失败（{@code @Validated} 标在类上，约束注解直接标在方法参数上）。
-     * 例如 {@code listByRoom(@NotNull Long roomId)}。
+     * <p>
+     * 【当前项目里没有触发路径，这一条属防御性登记】
+     * 本项目的校验全部走对象绑定：请求体用 {@code @Valid @RequestBody XxxRequest}
+     * （抛 MethodArgumentNotValidException），GET 查询参数用 {@code @Valid XxxPageQuery}
+     * （抛 BindException）。只有把约束注解直接标在<b>方法参数</b>上、
+     * 且所在类标了 {@code @Validated} 时才会抛本异常 ——
+     * 比如将来给 service 写 {@code find(@NotNull Long roomId)} 并给类加 @Validated。
+     * <p>
+     * 既然现在用不到，为什么还留着：理由与其他几个标准 MVC handler 完全相同 ——
+     * 一旦将来引入这种写法而这里没有对应处理器，兜底分支会把一个 400 变成 500，
+     * 而"参数没传"被记成服务端故障是最难自查的一类归类错误。
+     * 删掉它省不了什么，留着能挡住一次事故。
      */
     @ExceptionHandler(ConstraintViolationException.class)
     public ResponseEntity<Result<Void>> handleConstraintViolation(ConstraintViolationException ex) {
@@ -221,7 +232,8 @@ public class GlobalExceptionHandler {
      * 从 ConstraintViolation 里取字段名。
      * <p>
      * {@code getPropertyPath()} 返回的是 "方法名.参数名" 的完整路径
-     * （例如 "listByRoom.roomId"），对前端没有意义，所以只保留最后一段。
+     * （形如 {@code "find.roomId"}），方法名对前端没有意义还会泄漏内部实现，
+     * 所以只保留最后一段。
      */
     private static String formatViolation(ConstraintViolation<?> violation) {
         String path = violation.getPropertyPath().toString();

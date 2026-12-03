@@ -1,16 +1,16 @@
 package com.chaos.livebid.auction.service.impl;
 
 import com.chaos.livebid.auction.api.AuctionResultCode;
+import com.chaos.livebid.auction.dto.AuctionGoodsPageQuery;
 import com.chaos.livebid.auction.dto.AuctionGoodsSaveRequest;
 import com.chaos.livebid.auction.entity.AuctionGoods;
 import com.chaos.livebid.auction.mapper.AuctionGoodsMapper;
 import com.chaos.livebid.auction.service.AuctionGoodsService;
 import com.chaos.livebid.common.api.CommonResultCode;
+import com.chaos.livebid.common.api.PageResult;
 import com.chaos.livebid.common.exception.BusinessException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
-
-import java.util.List;
 
 /**
  * 拍品服务实现。
@@ -166,12 +166,42 @@ public class AuctionGoodsServiceImpl implements AuctionGoodsService {
         return goods;
     }
 
+    /**
+     * 分页查拍品列表。
+     * <p>
+     * 【为什么不再校验 roomId == null】
+     * 旧实现里那三行已经删了。不是因为不重要，而是因为它<b>搬了家</b>：
+     * 规则现在以 {@code @NotNull} 的形式写在 {@link AuctionGoodsPageQuery#roomId} 上，
+     * 由 Controller 的 {@code @Valid} 在进方法前拦下。在 service 里再写一遍
+     * 就是两份会各自漂移的规则（与 {@link #validateCrossField} 的注释同理）。
+     * 兜底在于失败方向是安全的：即使有人绕过 Controller 传了 null，
+     * SQL 拼成 {@code room_id = NULL} 在三值逻辑里恒为 UNKNOWN，结果是空集而不是全表。
+     * <p>
+     * 【count 为 0 就短路，不执行第二条 SQL】
+     * 空条件下的 ORDER BY + LIMIT 依然要走一遍索引扫描，这一次往返是纯浪费。
+     * 注意区分两种"空"：total == 0 是"该条件下根本没数据"，走 empty；
+     * 而 pageNum 超出总页数（共 3 页却请求第 99 页）时 count 返回的是真实总数，
+     * 必须走 of 分支，让 list 为空但 total/pages 照实返回 ——
+     * 前端需要知道"数据还在，只是你翻过头了"。
+     * <p>
+     * 【两条 SQL 之间的一致性窗口，以及为什么接受它】
+     * count 与 select 不在同一个事务里，中间若有插入/删除，
+     * total 与实际能翻出的条数就会差一两条。这是分页的固有特性，不是 bug。
+     * 想消除它得用 REPEATABLE READ 事务把两条查询包起来，代价是：
+     * 列表请求是高频读，长事务会占着连接池不放，还会拖长 undo log 的保留时间。
+     * 拿连接池压力去换一个用户根本感知不到的总数精确度，不值。
+     * （真正需要快照一致的是订单、支付这类场景，那里本来就该开事务。）
+     * <p>
+     * 刻意不打日志：列表是高频读接口，每次请求一条 INFO 会把真正有用的
+     * 创建/编辑/删除日志冲走。SQL 本身已由 mybatis 的 log-impl 在开发期输出。
+     */
     @Override
-    public List<AuctionGoods> listByRoom(Long roomId, Integer status) {
-        if (roomId == null) {
-            throw new BusinessException(CommonResultCode.BAD_REQUEST, "roomId 不能为空");
+    public PageResult<AuctionGoods> pageByRoom(AuctionGoodsPageQuery query) {
+        long total = auctionGoodsMapper.countByQuery(query);
+        if (total == 0) {
+            return PageResult.empty(query);
         }
-        return auctionGoodsMapper.selectByRoomId(roomId, status);
+        return PageResult.of(auctionGoodsMapper.selectPage(query), total, query);
     }
 
     /**

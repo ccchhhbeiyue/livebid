@@ -13,7 +13,7 @@
       列清单抽成片段复用。为什么手写而不是 select *：
       1. select * 会把后加的 TEXT/BLOB 大列一起拖进列表查询（detail 就是大列），带宽与内存白烧；
       2. 列顺序变化时位置映射会静默错位，显式列名不受影响；
-      3. 覆盖索引失效 —— 这是本系统最需要提防的一条，见 selectByRoomId 下方注释。
+      3. 覆盖索引失效 —— 这是本系统最需要提防的一条，见 selectPage 下方注释。
     -->
     <sql id="baseColumns">
         goods_id, room_id, seller_id, goods_name, goods_img, status,
@@ -124,31 +124,75 @@
     </select>
 
     <!--
-      按房间查拍品列表。status 传 null 表示查全部。
+      分页查询的公共条件片段，countByQuery 与 selectPage 共用。
+
+      【为什么必须共用这一份】
+      这是分页最经典的一类 bug：两条语句各写一份 WHERE，后来改了筛选条件只改其中一条，
+      于是 total 与 list 来自不同的查询 —— 前端显示"共 42 条"，翻页却只能翻出 30 条，
+      而且没有任何报错。抽成片段后条件只有一处定义：
+      "一个值只能有一个权威来源"这条原则对 SQL 片段同样成立。
+
+      索引：本条件走 idx_room_status (room_id, status)。
+      status 为 null 时只用 room_id 前缀，仍是该索引的最左前缀，不会退化成全表扫描。
 
       为什么用 <where> 而不是手写 "WHERE 1=1"：
       <where> 会在条件全为空时整个去掉 WHERE 关键字，而 "WHERE 1=1" 是
-      把拼写负担转嫁给读代码的人，两种写法的实际差异在于前者不会被复制粘贴出漏 AND。
-
-      索引提示：本查询走 idx_room_status (room_id, status)。
-      因为 SELECT 里带了大量非索引列，MySQL 必然要回表，所以这个查询
-      不是覆盖索引查询。阶段2 压测如果发现它是热点：
-      注意本查询**不**返回 detail（见 blobColumns 注释），
-      前端列表卡片不需要图文详情，需要时再按 goodsId 点详情接口。
-      解法是列表接口只 SELECT 少量展示列（窄查询）+ 详情接口按 ID 取全量（点查），
-      而不是给整个宽表加一堆冗余索引 —— 索引是有写放大代价的。
+      把拼写负担转嫁给读代码的人 —— 实际差异在于前者不会被复制粘贴出漏 AND。
+      （本片段里 room_id 恒存在所以 WHERE 一定会保留，但复用到"全部条件都可选"
+      的查询时这个差别就重要了。）
     -->
-    <select id="selectByRoomId" resultType="com.chaos.livebid.auction.entity.AuctionGoods">
-        SELECT
-        <include refid="baseColumns"/>
-        FROM auction_goods
+    <sql id="pageWhere">
         <where>
             room_id = #{roomId}
             <if test="status != null">
                 AND status = #{status}
             </if>
         </where>
-        ORDER BY create_time DESC
+    </sql>
+
+    <!--
+      总数统计。不 SELECT 任何业务列，让 MySQL 有机会只扫二级索引而不回表。
+      代价仍需记住：InnoDB 的 COUNT(*) 不是常数时间，它要沿最小的二级索引扫一遍，
+      大表上可能比数据查询本身还慢（出路见 PageResult.total 的注释）。
+    -->
+    <select id="countByQuery" parameterType="com.chaos.livebid.auction.dto.AuctionGoodsPageQuery"
+            resultType="long">
+        SELECT COUNT(*)
+        FROM auction_goods
+        <include refid="pageWhere"/>
+    </select>
+
+    <!--
+      取一页数据。
+
+      【ORDER BY 为什么必须带 goods_id 作次级排序键】
+      create_time 是 DATETIME(3)，同一毫秒内完全可能有多行（批量导入、阶段2 的压测）。
+      而 MySQL 对"排序键相同的行"不保证稳定顺序 —— 同一条 SQL 执行两次，
+      这些行的相对位置可能不同。翻页时后果是具体的：
+      第 1 页和第 2 页出现重复记录，而另一些记录永远不出现在任何一页。
+      加上唯一列 goods_id 后全序确定，分页才有意义。
+      这与 V1 里"DATETIME(3) 用于同秒大量出价的排序 tie-break"是同一个思想。
+
+      【LIMIT #{offset}, #{pageSize}】
+      offset 由 PageQuery.getOffset() 在 Java 侧算好，而不是让 SQL 写算术，
+      理由见该方法注释（保持 SQL 可整段复制去 EXPLAIN）。
+      两个值都被校验兜住：pageSize ∈ [1,100]、pageNum ∈ [1,100000]，
+      所以既不会出现 LIMIT 0，也不会出现乘法溢出导致的负偏移。
+
+      【不返回 detail】
+      列表一次取 N 行，带上 TEXT 大列的成本会被乘以 N；前端卡片不需要图文详情，
+      需要时按 goodsId 走详情接口（那里才拼 blobColumns）。
+      阶段2 压测若发现本查询是热点，解法是进一步收窄 SELECT 的展示列（窄查询），
+      而不是给宽表加一堆冗余索引 —— 索引是有写放大代价的。
+    -->
+    <select id="selectPage" parameterType="com.chaos.livebid.auction.dto.AuctionGoodsPageQuery"
+            resultType="com.chaos.livebid.auction.entity.AuctionGoods">
+        SELECT
+        <include refid="baseColumns"/>
+        FROM auction_goods
+        <include refid="pageWhere"/>
+        ORDER BY create_time DESC, goods_id DESC
+        LIMIT #{offset}, #{pageSize}
     </select>
 
 </mapper>

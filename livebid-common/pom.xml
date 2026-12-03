@@ -42,6 +42,17 @@
             <artifactId>slf4j-api</artifactId>
         </dependency>
 
+        <!--
+          PageQuery 上的 @Min / @Max 约束注解。与 livebid-auction 遵循同一条原则：
+          只引 API，不引实现 —— Hibernate Validator 由 livebid-app 的
+          spring-boot-starter-validation 提供，运行时存在一份就够。
+          底座模块带上实现等于替所有上层做技术选型。
+        -->
+        <dependency>
+            <groupId>jakarta.validation</groupId>
+            <artifactId>jakarta.validation-api</artifactId>
+        </dependency>
+
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>

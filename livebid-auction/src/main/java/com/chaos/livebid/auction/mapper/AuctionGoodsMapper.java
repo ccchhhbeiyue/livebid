@@ -1,8 +1,8 @@
 package com.chaos.livebid.auction.mapper;
 
+import com.chaos.livebid.auction.dto.AuctionGoodsPageQuery;
 import com.chaos.livebid.auction.entity.AuctionGoods;
 import org.apache.ibatis.annotations.Mapper;
-import org.apache.ibatis.annotations.Param;
 
 import java.util.List;
 
@@ -56,10 +56,29 @@ public interface AuctionGoodsMapper {
     AuctionGoods selectById(Long goodsId);
 
     /**
-     * 按房间查拍品，status 可为 null 表示不过滤。
-     * 用 @Param 显式命名：多参数方法不加 @Param，XML 里只能拿 arg0/param1，
-     * 编译期不报错、运行期才炸，是 MyBatis 最常见的低级故障。
+     * 统计满足查询条件的总行数，供分页结果的 total 与 pages 使用。
+     * <p>
+     * 返回 long 而不是 int：COUNT(*) 在 JDBC 里天然是 BIGINT，
+     * 与 {@code PageResult.total} 的类型对齐，避开一次"将来可能要改"的窄化转换。
+     * <p>
+     * 【为什么单独一条 count，而不是让 PageHelper 之类的插件自动生成】
+     * 插件靠拦截器改写 SQL，好处是少写一条语句，代价是"最终执行的 SQL 是什么"
+     * 变得不确定 —— 排查慢查询时无法把语句整段复制到客户端 EXPLAIN。
+     * 本项目在出价链路上追求完全可控，持久层不引入字节码增强是同一取向的延续。
+     * 另外插件普遍靠 ThreadLocal 传递分页参数，阶段2 的虚拟线程高并发下
+     * 一旦出现异步切换就可能串页，那类故障几乎无法复现。
      */
-    List<AuctionGoods> selectByRoomId(@Param("roomId") Long roomId,
-                                     @Param("status") Integer status);
+    long countByQuery(AuctionGoodsPageQuery query);
+
+    /**
+     * 按查询条件取一页拍品。
+     * <p>
+     * 入参是对象而不是多个 @Param 参数：{@link AuctionGoodsPageQuery} 继承了
+     * {@code PageQuery}，所以 XML 里 #{roomId}、#{status}、#{offset}、#{pageSize}
+     * 全部平级可取（MyBatis 用反射沿继承链找 getter，父类的 getOffset() 一样能拿到）。
+     * <p>
+     * 与 countByQuery 必须共用同一份 WHERE 条件，否则 total 与 list 会对不上 ——
+     * 前端显示"共 42 条"却翻不出第 3 页。落地手段是 XML 里抽出的 pageWhere 片段。
+     */
+    List<AuctionGoods> selectPage(AuctionGoodsPageQuery query);
 }

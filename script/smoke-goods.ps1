@@ -1,4 +1,4 @@
-# ============================================================================
+﻿# ============================================================================
 # 阶段0-2 冒烟测试：拍品 CRUD 五个接口
 #
 # 为什么写成脚本而不是手敲 curl：
@@ -174,11 +174,27 @@ if ($d.data.goodsId -ne $probeId) { throw "DTO 防线失效：注入的 goodsId=
 Invoke-Api DELETE "$base/$probeId" | Out-Null
 Write-Output 'OK  请求体注入 status/currentPrice/bidCount/goodsId 全部无效（DTO 结构性隔离）'
 
-# ========== 3. 按房间查列表 ==========
+# ========== 3. 按房间查列表（阶段0-5 起返回 PageResult，不再是裸数组）==========
 $r = Invoke-Api GET "$base`?roomId=1"
-Show 'GET /goods?roomId=1  列表（不过滤状态）' $r
+Show 'GET /goods?roomId=1  列表（不传分页参数，应走默认值）' $r
+# 【为什么专门断言默认值】这是 PageQuery 的一个设计承诺：
+# "没传"由字段初始值兜住（Spring 绑定查询参数时，缺失的参数不会触发 setter），
+# 而"传错"由 @Min/@Max 拒绝。两件事走的是完全不同的两条路径，
+# 一旦有人把初始值删了或改成 0，这里就会立刻炸 —— 而不是等到线上翻页翻不动。
+if ($r.data.pageNum -ne 1 -or $r.data.pageSize -ne 20) {
+    throw "未传分页参数时应使用默认值 pageNum=1 / pageSize=20，实际=$($r.data.pageNum)/$($r.data.pageSize)"
+}
+if ($r.data.list.Count -lt 1) { throw '默认分页查询应能取到前面用例创建的数据' }
+Write-Output "OK  未传分页参数时使用默认值 1/20，list 取到 $($r.data.list.Count) 条"
+
 $r = Invoke-Api GET "$base`?roomId=1&status=1"
 Show 'GET /goods?roomId=1&status=1  列表（竞拍中，应为空）' $r
+# status=1 无数据时走的是 PageResult.empty 分支：total=0 且不再执行第二条 SQL。
+# 断言 list 是空数组而不是 null —— 前端 .length 在 null 上会直接抛错。
+if ($r.data.total -ne 0) { throw "status=1 应无数据，实际 total=$($r.data.total)" }
+if ($r.data.list.Count -ne 0) { throw 'total=0 时 list 必须为空数组' }
+if ($r.data.pages -ne 0) { throw "total=0 时 pages 应为 0，实际=$($r.data.pages)" }
+Write-Output 'OK  无数据时 total=0 / pages=0 / list 为空数组（走 empty 短路，未执行数据查询）'
 
 # ========== 4. 编辑（乐观锁：必须带回 GET 拿到的 version）==========
 $editable = Invoke-Api GET "$base/$goodsId"
@@ -210,7 +226,7 @@ if ($d.data.version -ne $editable.data.version + 1) {
 }
 if ($null -ne $d.data.fixedPrice) { throw 'PUT 传了 fixedPrice:null，但库里没被清空（全量更新语义失效）' }
 $lst = Invoke-Api GET "$base`?roomId=1"
-if ($null -ne $lst.data[0].detail) { throw '列表接口返回了 detail 大列（窄查询被改宽）' }
+if ($null -ne $lst.data.list[0].detail) { throw '列表接口返回了 detail 大列（窄查询被改宽）' }
 Write-Output 'OK  详情含 detail / 列表不含 detail / version 递增 / fixedPrice 能被置空'
 
 # 再 PUT 一次用同一个旧 version —— 必须失败，这就是乐观锁在生效。
@@ -276,6 +292,11 @@ foreach ($case in @(
 # 所以每接一个标准异常，就要在这里钉一条用例，否则下次重构时默默退化没人知道。
 $root = 'http://localhost:8080'
 foreach ($case in @(
+        # 阶段0-5 起 roomId 收进了查询对象，缺失时走的是 BindException（@Valid 对象绑定）
+        # 而不再是 MissingServletRequestParameterException（@RequestParam 缺参数）。
+        # 对外表现完全一致（400/40000），所以断言不用改，但要知道触发路径变了：
+        # 这意味着 MissingServletRequestParameter 的 handler 目前已无用例覆盖，
+        # 与 ConstraintViolation 一样属防御性保留（Controller 里已无必填 @RequestParam）。
         @{ name = 'GET /goods 缺必填参数 roomId'; s = 400; c = 40000; m = 'GET'; u = "$base" },
         @{ name = 'GET /goods/abc 路径参数类型不匹配'; s = 400; c = 40000; m = 'GET'; u = "$base/abc" },
         @{ name = 'GET /goods/99999999 拍品不存在'; s = 404; c = 40401; m = 'GET'; u = "$base/99999999" },
@@ -304,6 +325,107 @@ if ($names -ne 'code,data,msg') {
 Invoke-Api DELETE "$base/$($probe.data)" | Out-Null
 Write-Output "OK  成功响应结构：字段恰好为 $names / code=20000 / msg=$($probe.msg) / data=新建 ID"
 
+# ========== 9. 分页专项（阶段0-5 新增）==========
+# 【为什么用专属的 roomId=9001】
+# 前面的用例在 roomId=1 下留下了数量不确定的数据，在它上面断言 total 只能写"大于等于"。
+# 而分页最容易出错的恰恰是精确边界：5 条 / 每页 2 条 = 3 页，末页只有 1 条。
+# 用一个专属房间造恰好 5 条，所有断言才能写成等号 —— 等号才能发现差一页的 bug。
+# 注：roomId 的存在性目前不校验（已知缺口，见 DTO 注释），所以 9001 可以直接用。
+$pageRoom = 9001
+$pageIds = @()
+foreach ($i in 1..5) {
+    $r = Invoke-Api POST $base @{ roomId = $pageRoom; sellerId = 1; goodsName = "分页样本-$i"; startPrice = 10; stepPrice = 5; durationSeconds = 60 }
+    $pageIds += $r.data
+}
+
+# 9.1 分页算术：5 条 / 每页 2 条 = 3 页（向上取整）
+$p1 = Invoke-Api GET "$base`?roomId=$pageRoom&pageNum=1&pageSize=2"
+if ($p1.data.total -ne 5) { throw "total 应为 5，实际=$($p1.data.total)" }
+if ($p1.data.pages -ne 3) { throw "pages 应为 3（(5+2-1)/2 向上取整），实际=$($p1.data.pages)" }
+if ($p1.data.list.Count -ne 2) { throw "第 1 页应有 2 条，实际=$($p1.data.list.Count)" }
+Write-Output "OK  分页算术：total=$($p1.data.total) / pageSize=2 → pages=$($p1.data.pages)，第 1 页 $($p1.data.list.Count) 条"
+
+# 9.2 PageResult 的字段清单必须恰好是这五个。
+# 与第 8 节同一个道理，而且这里风险更高：PageResult 是新写的出参类，
+# 多一个 public getter 就多一个响应字段，编译、启动、其他断言全都不会报警。
+#
+# 【本条断言第一次运行就失败了，但错的是断言本身】
+# 期望值原先写成 'list,pageNum,pageSize,pages,total'，实际得到
+# 'list,pageNum,pages,pageSize,total' —— 产品没问题，是 Sort-Object 的排序规则
+# 与我想当然的不一致：PowerShell 的字符串比较**默认不区分大小写**，
+# 于是 "pages" 与 "pageSize" 比到第 5 位是 's' 对 's'，接着比长度、短的排前面；
+# 若按区分大小写的 ASCII 序，'S'(83) < 's'(115)，pageSize 会在 pages 前面。
+# 这是今天第二次被同一个特性绊到（早上是 Select-String 默认不区分大小写，
+# 把日志正文里的 "Field error" 当成了 ERROR 级别）。
+# 教训：**断言的期望值必须来自实际观测，不能凭记忆书写**；
+# 写完后先跑一次看它怎么失败，才能确认它真的在测东西。
+$pnames = ($p1.data.PSObject.Properties | ForEach-Object { $_.Name } | Sort-Object) -join ','
+if ($pnames -ne 'list,pageNum,pages,pageSize,total') {
+    throw "PageResult 字段应恰好为 list,pageNum,pages,pageSize,total，实际=$pnames（是否多了 public getter？）"
+}
+Write-Output "OK  PageResult 字段恰好为 $pnames（无多余 getter 泄漏）"
+
+# 9.3 翻页不重不漏 —— 分页最容易被忽略的正确性判据。
+# 光看"每页都有数据"是不够的：如果 ORDER BY 不稳定（只按 create_time 排，
+# 而同一毫秒内有多行），MySQL 对相同排序键的行不保证顺序，
+# 于是同一条记录可能同时出现在第 1 页和第 2 页，而另一条永远不出现。
+# XML 里加了 goods_id 作次级排序键就是为了让全序确定，这条断言是它的守卫。
+$seen = @()
+foreach ($n in 1..3) {
+    $pg = Invoke-Api GET "$base`?roomId=$pageRoom&pageNum=$n&pageSize=2"
+    $seen += ($pg.data.list | ForEach-Object { $_.goodsId })
+}
+$uniq = @($seen | Sort-Object -Unique)
+if ($seen.Count -ne 5) { throw "三页合计应恰好 5 条，实际=$($seen.Count)（有重复或遗漏）" }
+if ($uniq.Count -ne 5) { throw "三页的 goodsId 应互不相同，去重后=$($uniq.Count)（翻页出现重复记录）" }
+$diff = Compare-Object $uniq @($pageIds | Sort-Object)
+if ($diff) { throw "翻页取到的 ID 集合与创建的 ID 集合不一致：$($diff | ConvertTo-Json -Compress)" }
+Write-Output 'OK  三页翻完恰好取回 5 条，无重复、无遗漏（ORDER BY 带 goods_id tie-break 生效）'
+
+# 9.4 末页不满：第 3 页应只剩 1 条
+$p3 = Invoke-Api GET "$base`?roomId=$pageRoom&pageNum=3&pageSize=2"
+if ($p3.data.list.Count -ne 1) { throw "末页应只有 1 条，实际=$($p3.data.list.Count)" }
+if ($p3.data.pages -ne 3) { throw "末页的 pages 仍应为 3，实际=$($p3.data.pages)" }
+Write-Output "OK  末页不满：第 3 页 $($p3.data.list.Count) 条"
+
+# 9.5 翻过头：list 为空，但 total / pages 必须照实返回。
+# 【这条最容易做错】把"翻过头"和"没数据"混为一谈的实现会返回 total=0，
+# 前端于是要么显示"暂无数据"（错的，数据还在），要么把分页控件整个隐掉，
+# 用户就再也回不到第 1 页了。这也正是 service 里 empty 与 of 两个分支必须分开的原因。
+$pOver = Invoke-Api GET "$base`?roomId=$pageRoom&pageNum=999&pageSize=2"
+if ($pOver.data.list.Count -ne 0) { throw "第 999 页应为空，实际=$($pOver.data.list.Count)" }
+if ($pOver.data.total -ne 5) { throw "翻过头时 total 仍应为 5（不能退化成 0），实际=$($pOver.data.total)" }
+if ($pOver.data.pages -ne 3) { throw "翻过头时 pages 仍应为 3，实际=$($pOver.data.pages)" }
+Write-Output "OK  翻过头：list 为空但 total=$($pOver.data.total) / pages=$($pOver.data.pages) 照实返回"
+
+# 9.6 分页参数的边界负例 —— 验的是"传错就拒"，而不是"传错就悄悄改"。
+# pageSize=1000 若被静默截断成 100，前端要 1000 条只拿到 100 条却收不到任何提示；
+# pageNum 过大会让 (pageNum-1)*pageSize 溢出成负数，
+# MySQL 收到 LIMIT -2147483648 报语法错误 → 500 污染告警。
+foreach ($case in @(
+        @{ name = 'pageSize=1000（超上限，DoS 防线）'; u = "$base`?roomId=$pageRoom&pageSize=1000" },
+        @{ name = 'pageSize=0（每页零条无意义）'; u = "$base`?roomId=$pageRoom&pageSize=0" },
+        @{ name = 'pageNum=0（页码从 1 开始）'; u = "$base`?roomId=$pageRoom&pageNum=0" },
+        @{ name = 'pageNum=100001（超上限，防 offset 乘法溢出）'; u = "$base`?roomId=$pageRoom&pageNum=100001" }
+    )) {
+    $actual = Invoke-ApiFail GET $case.u
+    Assert-Reject $case.name 400 40000 $actual
+}
+
+# 9.7 边界内的合法极值：pageSize=100 与 pageNum=100000 必须被接受。
+# 只测拒绝不测接受，很容易把上限写错一位（比如误写成 >= 而多拒一个合法值）。
+$edge = Invoke-Api GET "$base`?roomId=$pageRoom&pageNum=1&pageSize=100"
+if ($edge.data.pageSize -ne 100) { throw "pageSize=100 是合法上限，应被接受，实际=$($edge.data.pageSize)" }
+$edge2 = Invoke-Api GET "$base`?roomId=$pageRoom&pageNum=100000&pageSize=20"
+if ($edge2.data.pageNum -ne 100000) { throw "pageNum=100000 是合法上限，应被接受，实际=$($edge2.data.pageNum)" }
+if ($edge2.data.list.Count -ne 0) { throw '第 10 万页应为空，且不得报 500（offset 未溢出）' }
+Write-Output 'OK  合法极值 pageSize=100 / pageNum=100000 均被接受，且深页未触发 offset 溢出'
+
+# 9.8 清理：把这 5 条样本删掉，保证脚本可重复执行
+foreach ($id in $pageIds) { Invoke-Api DELETE "$base/$id" | Out-Null }
+Write-Output "OK  已清理分页样本 $($pageIds.Count) 条"
+
 Write-Output ''
 Write-Output '========== 冒烟测试全部断言通过 =========='
 Write-Output '所有负例已断言到 HTTP 状态 + 5 位业务码，不再有"返回 500 也算通过"的盲区。'
+Write-Output '分页已验证：算术、字段清单、翻页不重不漏、末页、翻过头、边界拒绝与接受。'
