@@ -1,8 +1,0 @@
-com\chaos\livebid\auction\api\AuctionResultCode.class
-com\chaos\livebid\auction\dto\AuctionGoodsSaveRequest.class
-com\chaos\livebid\auction\entity\AuctionGoods.class
-com\chaos\livebid\auction\controller\AuctionGoodsController.class
-com\chaos\livebid\auction\service\AuctionGoodsService.class
-com\chaos\livebid\auction\mapper\AuctionGoodsMapper.class
-com\chaos\livebid\auction\service\impl\AuctionGoodsServiceImpl.class
-com\chaos\livebid\auction\entity\BidRecord.class

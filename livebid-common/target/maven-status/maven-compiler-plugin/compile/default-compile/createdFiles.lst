@@ -1,6 +1,0 @@
-com\chaos\livebid\common\api\ResultCode.class
-com\chaos\livebid\common\api\Result.class
-com\chaos\livebid\common\api\CommonResultCode.class
-com\chaos\livebid\common\config\SecretConfigGuard$RequiredProperty.class
-com\chaos\livebid\common\config\SecretConfigGuard.class
-com\chaos\livebid\common\exception\BusinessException.class
