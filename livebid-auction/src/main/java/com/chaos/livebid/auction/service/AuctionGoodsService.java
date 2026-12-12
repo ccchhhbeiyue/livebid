@@ -50,4 +50,19 @@ public interface AuctionGoodsService {
      * 而查询对象只需在类上加一个字段。参数列表长度是接口稳定性的直接指标。
      */
     PageResult<AuctionGoods> pageByRoom(AuctionGoodsPageQuery query);
+
+    /**
+     * 开拍：拍品 0未开始 → 1竞拍中，并回写房间的当前拍品（r5）。
+     * <p>
+     * 【为什么这一步需要事务而 add/update/delete 不需要】
+     * 前三个都是单条 SQL，自带原子性；开拍有两个写 —— 改拍品状态 + 回写房间
+     * current_goods_id（跨域命令），必须要么都成要么都滚，否则会出现"拍品已竞拍
+     * 但房间没记录当前拍品"的不一致。用 @Transactional 把两个写包进一个本地事务。
+     * <p>
+     * 【开拍只认卖家本人】运营也不能开拍别人的拍品（用户拍板）：开拍是经营决策
+     * （何时开、什么节奏），与 r2"开播只认主播本人"同源；运营特权只在审核侧（下架/下播）。
+     * <p>
+     * 【前置条件】房间必须直播中、且同房无其他竞拍中拍品（互斥），二者都在改状态前校验。
+     */
+    void start(Long goodsId);
 }

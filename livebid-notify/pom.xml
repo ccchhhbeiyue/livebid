@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
@@ -14,14 +15,51 @@
     <description>通知域：订阅领域事件，投递站内信 / WebSocket 推送 / 平台消息</description>
 
     <!--
-      当前只有一个 package-info.java 说明本模块职责，没有任何实现，所以零依赖。
-      这不是偷懒：一个空模块带上"以后肯定用得到"的依赖，
-      等于在最还没想清楚的地方先做了技术选型。
+      阶段1-5 起本模块不再是空壳：它提供 WebSocket 通道与 Redis Pub/Sub 扇出。
 
-      阶段1-5（WebSocket 通道）或 1-7（成交通知）落地时会补：
-      livebid-common、livebid-api（订阅事件定义）、spring-websocket / spring-context。
-      注意本模块只消费事件、不被业务模块调用，所以没有任何模块会依赖它 ——
-      只有 livebid-app 依赖它以便把它的 Bean 装配进容器。
+      【依赖方向的铁律】本模块只依赖 common 与 api，绝不依赖任何业务模块 ——
+      它消费的是 api 里的事件契约（RoomEvent / RoomEventPublisher），
+      不认识 auction 的出价、room 的房间表。业务模块反过来依赖 api 的契约来调用它，
+      所以没有任何业务模块会依赖本模块，只有 livebid-app 依赖它以便把 Bean 装配进容器。
     -->
+    <dependencies>
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-common</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-api</artifactId>
+        </dependency>
+
+        <!-- WebSocket 服务端支持（spring-websocket + 容器集成） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-websocket</artifactId>
+        </dependency>
+
+        <!--
+          事件序列化用 Boot 4 容器里的 Jackson 3（tools.jackson）。
+          显式声明而不是指望 starter-websocket 传递带入：
+          后者并不保证带 JSON starter，缺了会在编译期报"找不到 JsonMapper"。
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-json</artifactId>
+        </dependency>
+
+        <!-- Redis Pub/Sub 扇出（w2）：跨实例把事件分发给持有连接的那个实例 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+
+        <!-- 只为 @Slf4j。编译期注解处理器，optional 不传染给依赖本模块的人 -->
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
 
 </project>

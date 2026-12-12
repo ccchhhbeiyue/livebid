@@ -53,6 +53,25 @@
             <artifactId>jakarta.validation-api</artifactId>
         </dependency>
 
+        <!--
+          PageQuery#getOffset 上的 @Schema(hidden=true)。与本模块其他依赖是同一条原则：
+          只引注解，不引 springdoc-openapi-starter（那会拖进 swagger-core、webjars、
+          自动配置等一大片实现，等于让所有模块都被文档技术选型绑定）。
+
+          为何 optional=true：不传递给依赖 common 的模块。它们的运行时 classpath
+          上本来就会有这个 jar（由 livebid-app 的 springdoc starter 传递提供），
+          再传一份只会制造版本漂移的机会。
+
+          一个值得知道的降级行为：若将来某个服务不引 springdoc，注解类在运行时
+          不存在 —— JVM 对缺失的注解是静默忽略（不报 NoClassDefFoundError），
+          只是 @Schema 不再起作用。而那种情况下本来也没有文档要隐藏，行为恰好正确。
+        -->
+        <dependency>
+            <groupId>io.swagger.core.v3</groupId>
+            <artifactId>swagger-annotations-jakarta</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>

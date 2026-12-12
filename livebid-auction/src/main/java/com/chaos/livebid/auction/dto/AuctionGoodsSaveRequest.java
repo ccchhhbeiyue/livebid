@@ -49,27 +49,18 @@ public class AuctionGoodsSaveRequest {
     /**
      * 所属直播间。
      * <p>
-     * 只校验非空，不校验"该房间是否真的存在"。原因：
-     * 校验存在性要跨模块查 room 域，而业务模块之间禁止直接依赖（见 livebid-api 的规则），
-     * 必须走 api 模块定义的接口 —— 阶段1-2 建好 room 域后再接。
+     * 这里只校验非空；"该房间是否真的存在"在 service 层经 RoomQueryApi 跨域验证
+     * （1-2/r4 已接，见 AuctionGoodsServiceImpl#validateRoomExists）。
+     * 存在性校验不放注解里，是因为它需要查库，而 Bean Validation 的注解
+     * 应该是廉价、本地、无副作用的 —— 把 DB 查询藏进校验注解，
+     * 会让"参数格式检查"悄悄变成"一次远程调用"，测试与排查成本都失控。
      * <p>
-     * ★ 已知一致性缺口：本库<b>刻意不建外键</b>（见 V1__init_schema.sql 的设计说明：
-     * 分库后物理失效、级联检查带来额外锁开销、阻塞后续 DDL 演进）。
-     * 所以往不存在的 roomId 挂拍品<b>不会被数据库拦住</b>，会静默产生一条孤儿数据。
-     * 阶段1-2 必须补上跨域校验，在那之前不要把这个接口开放给真实商家。
+     * ★ 背景：本库<b>刻意不建外键</b>（见 V1__init_schema.sql 的设计说明：
+     * 分库后物理失效、级联检查带来额外锁开销、阻塞后续 DDL 演进），
+     * 参照完整性由应用层校验兜底 —— 往不存在的 roomId 挂拍品会被 400/40001 拦住。
      */
     @NotNull(message = "必须指定所属直播间")
     private Long roomId;
-
-    /**
-     * 卖家 ID。
-     * <p>
-     * ★ 已知安全缺口（IDOR）：这个值取自请求体，任何人都能往别人的房间挂拍品。
-     * 阶段1-1 接入 JWT 后必须从 SecurityContext 取当前登录用户，并把这个字段从 DTO 里删掉 ——
-     * 不是"忽略它"，是删掉，让它在契约里消失。
-     */
-    @NotNull(message = "必须指定卖家")
-    private Long sellerId;
 
     /** 与列定义 VARCHAR(128) 对齐。超长在严格模式下会抛 SQL 异常，错误信息里带 SQL 片段 */
     @NotBlank(message = "商品名称不能为空")
@@ -146,20 +137,20 @@ public class AuctionGoodsSaveRequest {
     /**
      * 转成持久化实体。
      * <p>
-     * 【为什么只搬这 10 个字段，而不是 BeanUtils.copyProperties】
+     * 【为什么只搬这 9 个字段，而不是 BeanUtils.copyProperties】
      * 逐字段赋值看着笨，但它就是那道防线本身：
      * 实体将来新增字段时，这个方法不会自动把它带上，编译器和 code review 会逼你显式决定
      * "这个新字段允许客户端写入吗"。
      * {@code BeanUtils.copyProperties} 正好相反 —— 它按名字自动匹配，
      * 新加一个 {@code status} 字段就会被静默地拷贝进来，防线在无人察觉时消失。
      * <p>
-     * 同理，这里不给 goodsId / status / currentPrice 等任何字段赋值：
-     * 它们只能由服务端与数据库建立。
+     * 同理，这里不给 goodsId / sellerId / status / currentPrice 等任何字段赋值：
+     * 它们只能由服务端与数据库建立。sellerId 尤其是 1-1/d 修掉的 IDOR 缺口 ——
+     * 它不再来自请求体，而由 service 从当前登录人取（见 AuctionGoodsServiceImpl#add）。
      */
     public AuctionGoods toEntity() {
         AuctionGoods entity = new AuctionGoods();
         entity.setRoomId(roomId);
-        entity.setSellerId(sellerId);
         entity.setGoodsName(goodsName);
         entity.setGoodsImg(goodsImg);
         entity.setDetail(detail);

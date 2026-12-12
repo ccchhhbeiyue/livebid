@@ -35,6 +35,28 @@
         <java.version>21</java.version>
         <!-- Boot BOM 不托管 MyBatis，版本集中在这里改一处即可 -->
         <mybatis-starter.version>4.0.1</mybatis-starter.version>
+        <!--
+          Boot BOM 同样不托管 springdoc，而且它的版本必须跟 Boot 的 minor 线配对，
+          选错的失败方式是运行时 NoSuchMethodError，不是编译错误 —— 所以这里的取值
+          是查了 springdoc 各版本 pom 的 parent 之后定的，依据记录在下方 dependencyManagement。
+        -->
+        <springdoc.version>3.0.3</springdoc.version>
+        <!--
+          ★ 这个版本不能自己拍，必须跟 springdoc 传递引入的那一份保持一致（当前是 2.2.47）。
+          为什么需要显式管：livebid-common 要直接引它（见该模块 pom），而它不在 Boot BOM 里，
+          不锁版本就只能写死在子模块 —— 将来升 springdoc 时没人会记得同步，
+          结果是 Maven 的「最近者优先」把旧版注解抹下来，与新 springdoc 共存。
+          核对方式：mvn -pl livebid-app dependency:tree -Dincludes=io.swagger.core.v3
+        -->
+        <swagger-annotations.version>2.2.47</swagger-annotations.version>
+        <!--
+          Boot BOM 不托管 jjwt。版本依据（阶段1-1/b 定版）：
+          镜像 maven-metadata 里 latest=release=0.13.0（正式版，非 SNAPSHOT/alpha）；
+          其根 pom 的 jdk.version=7（基线 JDK 7、另有 jdk8AndLater profile），
+          对本工程 JDK 21 无任何门槛风险。jjwt 独立于 Spring 生态，
+          不存在 springdoc 那种「按 Boot minor 线配对」的约束，取最新正式版即可。
+        -->
+        <jjwt.version>0.13.0</jjwt.version>
     </properties>
 
     <!--
@@ -53,6 +75,80 @@
                 <groupId>org.mybatis.spring.boot</groupId>
                 <artifactId>mybatis-spring-boot-starter-test</artifactId>
                 <version>${mybatis-starter.version}</version>
+            </dependency>
+
+            <!--
+              【springdoc 3.0.3 的版本依据】
+              springdoc 的大版本对应 Boot 的大版本（2.x→Boot 3，3.x→Boot 4），
+              但 3.x 内部还按 Boot 的 minor 分线，这一点从它的 pom parent 能直接读出来：
+
+                springdoc 3.0.3  <-  spring-boot-starter-parent:4.0.5
+                springdoc 3.1.1  <-  spring-boot-starter-parent:4.1.0
+                springdoc 3.2.1  <-  spring-boot-starter-parent:4.2.0
+
+              本工程是 Boot 4.0.6，所以取 3.0.x 线的最新版 3.0.3（它编译于 4.0.5，
+              与我们只差一个 patch 版本）。不追最新的 3.2.1 有两个具体理由：
+              其一，它可能调用 Boot 4.2 才引入的 API，在 4.0.6 上就是运行时
+              NoSuchMethodError —— 编译期完全看不出来；其二，3.2.x 把 swagger-core
+              从 2.2.47 跳到了 3.0.0，是个大版本跳跃，没必要在阶段0 承担这个变动。
+
+              升级 Boot 到 4.1/4.2 时，这一行必须跟着换线，别只改 Boot 版本。
+            -->
+            <dependency>
+                <groupId>org.springdoc</groupId>
+                <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+                <version>${springdoc.version}</version>
+            </dependency>
+            <!--
+              纯注解 jar，无传递依赖。单独管版本是因为 livebid-common 需要直接用
+              @Schema(hidden=true) 把 PageQuery 的派生 getter 从文档里藏掉
+              （理由写在 PageQuery#getOffset 的注释里）。
+              它同时也是 springdoc 的传递依赖，所以两份版本必须一致，见上方 property。
+            -->
+            <dependency>
+                <groupId>io.swagger.core.v3</groupId>
+                <artifactId>swagger-annotations-jakarta</artifactId>
+                <version>${swagger-annotations.version}</version>
+            </dependency>
+            <!--
+              业务模块只为一个注解而引它：@ParameterObject。
+              不加的后果：GET 列表接口用一个 POJO 接收查询条件时（本项目的 PageQuery
+              继承体系），springdoc 会把它当成**一个名叫 query 的对象型查询参数**写进文档，
+              而 HTTP 查询串里根本传不了对象 —— Swagger UI 只渲染出一个叫 query 的文本框，
+              前端看不出应该发 ?pageNum=1&pageSize=20&roomId=1。文档直接不可用。
+
+              它是 starter-common 而非纯注解 jar（springdoc 没有单独的注解模块），
+              会传递带入 swagger-core-jakarta。这是为了文档正确性而接受的一处例外，
+              各业务模块用 optional=true 引，不相互传染；运行时的那一份由
+              livebid-app 的 springdoc-openapi-starter-webmvc-ui 传递提供。
+            -->
+            <dependency>
+                <groupId>org.springdoc</groupId>
+                <artifactId>springdoc-openapi-starter-common</artifactId>
+                <version>${springdoc.version}</version>
+            </dependency>
+
+            <!--
+              【jjwt 三件套】api 是编译期接口；impl 与 jackson 是运行期实现，
+              子模块里用 runtime scope 引（见 livebid-user/pom.xml）——
+              impl 由 jjwt 在运行期通过 ServiceLoader 发现，编译期根本不需要看见它。
+              jjwt-jackson 传递的 jackson-databind 版本会被 Boot BOM 接管，
+              与本工程的 Jackson 2.x 线同源，不会引入第二份 Jackson。
+            -->
+            <dependency>
+                <groupId>io.jsonwebtoken</groupId>
+                <artifactId>jjwt-api</artifactId>
+                <version>${jjwt.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.jsonwebtoken</groupId>
+                <artifactId>jjwt-impl</artifactId>
+                <version>${jjwt.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.jsonwebtoken</groupId>
+                <artifactId>jjwt-jackson</artifactId>
+                <version>${jjwt.version}</version>
             </dependency>
 
             <!-- 模块间依赖也走这里，避免各模块版本各自漂移 -->

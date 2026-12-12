@@ -27,6 +27,16 @@
         </dependency>
 
         <!--
+          跨域契约：CurrentUserApi / CurrentUser。拍品写操作要取「当前登录人」做归属校验，
+          但 auction 不能依赖 user 域（业务模块互不依赖），只依赖本契约，
+          运行期由 app 把 user 域的实现注入进来。这是 1-1/d 修 IDOR 的架构落点。
+        -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-api</artifactId>
+        </dependency>
+
+        <!--
           只提供 @RestController / @RequestMapping / @RequestBody / @PathVariable / @RequestParam
           这些注解，不含 Tomcat 与 MVC 运行时。
         -->
@@ -62,6 +72,46 @@
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-annotations</artifactId>
+        </dependency>
+
+        <!--
+          只为 AuctionGoodsController#pageByRoom 上的 @ParameterObject。
+          完整理由与权衡见父 pom 的 dependencyManagement 处。
+
+          这里必须坦白一件事：它是 starter-common，会传递带入 swagger-core-jakarta
+          等运行期实现，与本模块顶部「只引 API、不引实现」的原则相左。
+          仍然接受它，是因为不加的代价更大：每个 GET 列表接口的文档都是错的。
+          optional=true 至少把它限制在编译期，不向依赖本模块的人传递。
+        -->
+        <dependency>
+            <groupId>org.springdoc</groupId>
+            <artifactId>springdoc-openapi-starter-common</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!--
+          ===== Redis（阶段1-3 出价核心）=====
+          出价主链路走 Redis Lua：竞拍中的当前价、最高出价人是热态权威值，
+          出价校验以「函数库」形式常驻 Redis（FUNCTION LOAD），FCALL 一次往返内原子完成。
+
+          两个依赖各司其职，都不写 version（由 spring-boot-dependencies BOM 托管，与 app 的
+          starter-data-redis 同源，不会引入第二份 Lettuce）：
+            spring-data-redis  提供 StringRedisTemplate / RedisSerializer 等标准抽象类型；
+            lettuce-core       提供 FUNCTION LOAD / FCALL 的原生命令 —— Spring Data Redis
+                               对 Redis Function 的抽象很薄，出价函数的加载与调用要走 Lettuce 原生 API。
+
+          为什么业务模块可以引具体客户端（与顶部「只引 API、不引实现」原则相左）：
+          运行期的连接池、LettuceConnectionFactory 仍由 livebid-app 的 starter-data-redis 统一装配，
+          本模块复用同一个连接工厂、不另建连接；这里引 lettuce-core 只为拿到 FCALL 的编译期类型。
+          这是为「出价校验函数库常驻」这一核心能力接受的实现依赖，与 springdoc starter-common 同理。
+        -->
+        <dependency>
+            <groupId>org.springframework.data</groupId>
+            <artifactId>spring-data-redis</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.lettuce</groupId>
+            <artifactId>lettuce-core</artifactId>
         </dependency>
 
         <dependency>

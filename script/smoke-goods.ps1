@@ -47,6 +47,10 @@ function Invoke-Api {
         # 请求体方向也一样：显式转 UTF-8 字节，编码链路全程由我们控制
         $params.Body = [System.Text.Encoding]::UTF8.GetBytes($json)
     }
+    # 阶段1-1/c：鉴权过滤器上线后所有请求带上令牌（若已取得）。
+    # 做成脚本级全局变量而不是函数参数：十几个调用点逐个改漏一个就是假失败，
+    # 而令牌是整个脚本的关注点，不是某一次调用的。
+    if ($script:AuthToken) { $params.Headers = @{ Authorization = "Bearer $script:AuthToken" } }
     $resp = Invoke-WebRequest @params
     $text = [System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray())
     return $text | ConvertFrom-Json
@@ -74,6 +78,9 @@ function Invoke-ApiFail {
         $params.ContentType = 'application/json; charset=utf-8'
         $params.Body = [System.Text.Encoding]::UTF8.GetBytes($json)
     }
+    # 同 Invoke-Api：负例也要带令牌 —— 否则拿到的是 401 而不是预期的校验拒绝码，
+    # 「没带令牌」和「校验生效」两种失败会混成一团。
+    if ($script:AuthToken) { $params.Headers = @{ Authorization = "Bearer $script:AuthToken" } }
 
     try {
         Invoke-WebRequest @params | Out-Null
@@ -111,9 +118,43 @@ function Show($title, $obj) {
     Write-Output ''
 }
 
+# ========== 0. 领取回归凭证（阶段1-1/c 新增；1-1/d 起须为商家）==========
+# 鉴权过滤器上线后，写操作不带令牌一律 401/40102。
+# 1-1/d 又加了归属与角色校验：观众(role0)禁写，所以回归账号必须是商家(role1)。
+# 注册接口一律发 role=0（客户端不能自报角色），由脚本直接改库模拟"后台授权"为商家，
+# 改完再登录领新令牌 —— 与 smoke-auth.ps1 同一条真实运维路径。
+$mysql = 'C:\Program Files\MySQL\MySQL Server 8.4\bin\mysql.exe'
+function Invoke-MySql([string]$sql) {
+    $q = @('--default-character-set=utf8mb4', '-h', '127.0.0.1', '-P', '3306',
+        ('-u' + $env:DB_USERNAME), ('--password=' + $env:DB_PASSWORD), 'live_bid', '-e', $sql)
+    # mysql 把「命令行带密码」警告写到 stderr，Stop 模式下会放大成终止异常，局部降级 Continue。
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    & $mysql @q 2>$null | Out-Null
+    $ErrorActionPreference = $prevEap
+}
+$cred = @{ username = 'smoke_goods'; nickname = '冒烟回归'; password = 'pass1234' }
+try { Invoke-Api POST 'http://localhost:8080/users' $cred | Out-Null } catch { }
+Invoke-MySql "update user_account set role=1 where username='smoke_goods'"
+$login = Invoke-Api POST 'http://localhost:8080/users/login' $cred
+$script:AuthToken = $login.data.accessToken
+if (-not $script:AuthToken) { throw '拿不到回归令牌，登录接口异常' }
+if ($login.data.role -ne 1) { throw "回归账号应为商家 role=1，实际 role=$($login.data.role)（改库未生效？）" }
+Write-Output "OK  已领取回归令牌（userId=$($login.data.userId) role=$($login.data.role)）"
+
+# ========== 0b. 建真实房间（1-2/r4 起 roomId 存在性会校验）==========
+# 旧版硬编码 roomId=1 碰巧撞上自增主键的第一行；校验上线后假 ID 会全部撞 40001。
+# 由回归账号（商家）走真实 API 建房，再用详情接口把对外 roomCode 换成内部 roomId
+# （拍品契约里用的是内部 ID，而房间对外契约只有 roomCode —— 两套号码各司其职）。
+$roomResp = Invoke-Api POST 'http://localhost:8080/rooms' @{ roomTitle = '拍品冒烟专属房间' }
+$roomCode = $roomResp.data
+if (-not $roomCode) { throw '专属房间创建失败，无法继续' }
+$roomDetail = Invoke-Api GET "http://localhost:8080/rooms/$roomCode"
+$roomId = $roomDetail.data.roomId
+Write-Output "OK  专属房间已创建 roomCode=$roomCode roomId=$roomId"
+
 # ========== 1. 新增（含中文 + emoji，验 utf8mb4）==========
 $new = [ordered]@{
-    roomId          = 1
+    roomId          = $roomId
     sellerId        = 1001
     goodsName       = '和田玉手串 🎋 编号A-07'
     goodsImg        = 'https://img.example.com/a07.jpg'
@@ -152,7 +193,7 @@ Write-Output 'OK  POST 传入的 detail 已落库，能从详情接口原样读�
 # 这是两种完全不同的安全模型：拒绝会让合法的多余字段也报错（对前端不友好），
 # 忽略则让攻击面在类型层面直接消失。
 $hostile = [ordered]@{
-    roomId          = 1
+    roomId          = $roomId
     sellerId        = 1001
     goodsName       = '注入探测用拍品'
     startPrice      = 100.00
@@ -175,8 +216,8 @@ Invoke-Api DELETE "$base/$probeId" | Out-Null
 Write-Output 'OK  请求体注入 status/currentPrice/bidCount/goodsId 全部无效（DTO 结构性隔离）'
 
 # ========== 3. 按房间查列表（阶段0-5 起返回 PageResult，不再是裸数组）==========
-$r = Invoke-Api GET "$base`?roomId=1"
-Show 'GET /goods?roomId=1  列表（不传分页参数，应走默认值）' $r
+$r = Invoke-Api GET "$base`?roomId=$roomId"
+Show "GET /goods?roomId=$roomId  列表（不传分页参数，应走默认值）" $r
 # 【为什么专门断言默认值】这是 PageQuery 的一个设计承诺：
 # "没传"由字段初始值兜住（Spring 绑定查询参数时，缺失的参数不会触发 setter），
 # 而"传错"由 @Min/@Max 拒绝。两件事走的是完全不同的两条路径，
@@ -187,8 +228,8 @@ if ($r.data.pageNum -ne 1 -or $r.data.pageSize -ne 20) {
 if ($r.data.list.Count -lt 1) { throw '默认分页查询应能取到前面用例创建的数据' }
 Write-Output "OK  未传分页参数时使用默认值 1/20，list 取到 $($r.data.list.Count) 条"
 
-$r = Invoke-Api GET "$base`?roomId=1&status=1"
-Show 'GET /goods?roomId=1&status=1  列表（竞拍中，应为空）' $r
+$r = Invoke-Api GET "$base`?roomId=$roomId&status=1"
+Show "GET /goods?roomId=$roomId&status=1  列表（竞拍中，应为空）" $r
 # status=1 无数据时走的是 PageResult.empty 分支：total=0 且不再执行第二条 SQL。
 # 断言 list 是空数组而不是 null —— 前端 .length 在 null 上会直接抛错。
 if ($r.data.total -ne 0) { throw "status=1 应无数据，实际 total=$($r.data.total)" }
@@ -225,7 +266,7 @@ if ($d.data.version -ne $editable.data.version + 1) {
     throw "乐观锁未递增：应为 $($editable.data.version + 1)，实际 $($d.data.version)"
 }
 if ($null -ne $d.data.fixedPrice) { throw 'PUT 传了 fixedPrice:null，但库里没被清空（全量更新语义失效）' }
-$lst = Invoke-Api GET "$base`?roomId=1"
+$lst = Invoke-Api GET "$base`?roomId=$roomId"
 if ($null -ne $lst.data.list[0].detail) { throw '列表接口返回了 detail 大列（窄查询被改宽）' }
 Write-Output 'OK  详情含 detail / 列表不含 detail / version 递增 / fixedPrice 能被置空'
 
@@ -272,13 +313,18 @@ Assert-Reject 'DELETE 第二次（拍品已不存在）' 404 40401 $again
 # 分清它们才能证明"校验责任划分"真的是按计划落地的，
 # 而不是所有东西都挤在一处、或两处重复写。
 foreach ($case in @(
-        @{ name = 'stepPrice=0（会导致任意加价恒合法）'; s = 400; c = 40000; body = @{ roomId = 1; sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 0; durationSeconds = 60 } },
-        @{ name = 'fixedPrice < startPrice（跨字段规则）'; s = 400; c = 40001; body = @{ roomId = 1; sellerId = 1; goodsName = 'x'; startPrice = 100; stepPrice = 10; fixedPrice = 50; durationSeconds = 60 } },
-        @{ name = '超长名称（防静默截断）'; s = 400; c = 40000; body = @{ roomId = 1; sellerId = 1; goodsName = ('A' * 200); startPrice = 10; stepPrice = 5; durationSeconds = 60 } },
-        @{ name = 'duration 超 4 小时'; s = 400; c = 40000; body = @{ roomId = 1; sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 5; durationSeconds = 999999 } },
+        @{ name = 'stepPrice=0（会导致任意加价恒合法）'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 0; durationSeconds = 60 } },
+        @{ name = 'fixedPrice < startPrice（跨字段规则）'; s = 400; c = 40001; body = @{ roomId = $roomId; sellerId = 1; goodsName = 'x'; startPrice = 100; stepPrice = 10; fixedPrice = 50; durationSeconds = 60 } },
+        @{ name = '超长名称（防静默截断）'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = ('A' * 200); startPrice = 10; stepPrice = 5; durationSeconds = 60 } },
+        @{ name = 'duration 超 4 小时'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 5; durationSeconds = 999999 } },
         @{ name = '缺 roomId'; s = 400; c = 40000; body = @{ sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 5; durationSeconds = 60 } },
-        @{ name = 'goodsName 为空白字符串'; s = 400; c = 40000; body = @{ roomId = 1; sellerId = 1; goodsName = '   '; startPrice = 10; stepPrice = 5; durationSeconds = 60 } },
-        @{ name = 'startPrice 传了非数字（JSON 解析失败）'; s = 400; c = 40000; body = @{ roomId = 1; sellerId = 1; goodsName = 'x'; startPrice = 'abc'; stepPrice = 5; durationSeconds = 60 } }
+        @{ name = 'goodsName 为空白字符串'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = '   '; startPrice = 10; stepPrice = 5; durationSeconds = 60 } },
+        @{ name = 'startPrice 传了非数字（JSON 解析失败）'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = 'x'; startPrice = 'abc'; stepPrice = 5; durationSeconds = 60 } },
+        # 1-2/r4：参照完整性由应用层兜底（本库刻意不建外键）。
+        # 期望 40001 而非 40000：它不是注解拦的格式错，是 service 里查库后的跨域业务校验。
+        # 注意 validateCrossField 先于 validateRoomExists，所以本条其余字段必须全合法，
+        # 否则会先撞上别的规则，断言就验不到"房间存在性"这一条了。
+        @{ name = 'roomId 指向不存在的房间（孤儿拍品，跨域校验）'; s = 400; c = 40001; body = @{ roomId = 99999999; sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 5; durationSeconds = 60 } }
     )) {
     $actual = Invoke-ApiFail POST $base $case.body
     Assert-Reject $case.name $case.s $case.c $actual
@@ -310,7 +356,7 @@ foreach ($case in @(
 # ========== 8. 成功响应的结构也得钉住 ==========
 # 业务码从 200 改成了 20000，这是一次对前端不兼容的变更。
 # 不断言就会默默漂移；断言了，改动时必须主动来这里更新，形成一道确认仪式。
-$probe = Invoke-Api POST $base @{ roomId = 1; sellerId = 1; goodsName = '结构断言用'; startPrice = 10; stepPrice = 5; durationSeconds = 60 }
+$probe = Invoke-Api POST $base @{ roomId = $roomId; sellerId = 1; goodsName = '结构断言用'; startPrice = 10; stepPrice = 5; durationSeconds = 60 }
 if ($probe.code -ne 20000) { throw "成功响应的业务码应为 20000，实际=$($probe.code)" }
 if ($probe.msg -ne '操作成功') { throw "成功响应的文案应为'操作成功'，实际=$($probe.msg)（旧版拼错为 sucess）" }
 # 响应体的字段名必须恰好是 code / msg / data 三个。
@@ -326,12 +372,14 @@ Invoke-Api DELETE "$base/$($probe.data)" | Out-Null
 Write-Output "OK  成功响应结构：字段恰好为 $names / code=20000 / msg=$($probe.msg) / data=新建 ID"
 
 # ========== 9. 分页专项（阶段0-5 新增）==========
-# 【为什么用专属的 roomId=9001】
-# 前面的用例在 roomId=1 下留下了数量不确定的数据，在它上面断言 total 只能写"大于等于"。
+# 【为什么用专属房间】
+# 前面的用例在主房间里留下了数量不确定的数据，在它上面断言 total 只能写"大于等于"。
 # 而分页最容易出错的恰恰是精确边界：5 条 / 每页 2 条 = 3 页，末页只有 1 条。
 # 用一个专属房间造恰好 5 条，所有断言才能写成等号 —— 等号才能发现差一页的 bug。
-# 注：roomId 的存在性目前不校验（已知缺口，见 DTO 注释），所以 9001 可以直接用。
-$pageRoom = 9001
+# 注：1-2/r4 起 roomId 存在性会校验，原先的假 ID 9001 不能用了 —— 建第二个真实房间。
+$pageRoomResp = Invoke-Api POST 'http://localhost:8080/rooms' @{ roomTitle = '拍品分页专属房间' }
+$pageRoomCode = $pageRoomResp.data
+$pageRoom = (Invoke-Api GET "http://localhost:8080/rooms/$pageRoomCode").data.roomId
 $pageIds = @()
 foreach ($i in 1..5) {
     $r = Invoke-Api POST $base @{ roomId = $pageRoom; sellerId = 1; goodsName = "分页样本-$i"; startPrice = 10; stepPrice = 5; durationSeconds = 60 }
@@ -424,6 +472,11 @@ Write-Output 'OK  合法极值 pageSize=100 / pageNum=100000 均被接受，且�
 # 9.8 清理：把这 5 条样本删掉，保证脚本可重复执行
 foreach ($id in $pageIds) { Invoke-Api DELETE "$base/$id" | Out-Null }
 Write-Output "OK  已清理分页样本 $($pageIds.Count) 条"
+
+# 9.9 清理两个专属房间：房间 API 没有删除端点（已结束的房间是历史数据，产品上不删），
+# 冒烟残留只能走库清 —— 不清的话每跑一次多两个房间，污染广场分页类断言
+Invoke-MySql "delete from live_room where room_code in ('$roomCode','$pageRoomCode')"
+Write-Output 'OK  已清理专属房间 2 个'
 
 Write-Output ''
 Write-Output '========== 冒烟测试全部断言通过 =========='

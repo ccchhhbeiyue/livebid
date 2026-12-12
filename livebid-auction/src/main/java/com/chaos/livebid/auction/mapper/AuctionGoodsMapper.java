@@ -3,7 +3,10 @@ package com.chaos.livebid.auction.mapper;
 import com.chaos.livebid.auction.dto.AuctionGoodsPageQuery;
 import com.chaos.livebid.auction.entity.AuctionGoods;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
 
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
 import java.util.List;
 
 /**
@@ -27,29 +30,42 @@ public interface AuctionGoodsMapper {
     int insert(AuctionGoods auctionGoods);
 
     /**
-     * 仅当拍品处于未开始状态时删除。
+     * 运营下架：删除任何未开始的拍品，<b>不限归属</b>（平台审核权，1-1/d 定的权限矩阵）。
      * <p>
-     * 方法名为什么是 deleteIfNotStarted 而不是 deleteById：
+     * 方法名为什么是 deleteAnyIfNotStarted 而不是 deleteById：
      * 如果叫 deleteById，签名看起来是无条件删除，调用者会以为它总能删掉；
      * 而 SQL 里偷加了 status 条件后，"返回 0" 变成一种调用者不会注意到的失败。
-     * <b>方法名必须说清它承诺了什么</b>，返回影响行数而不是 void 也服务于此。
+     * <b>方法名必须说清它承诺了什么</b>：Any 表明不限卖家，IfNotStarted 表明仍受状态守卫。
+     * 返回影响行数而不是 void 也服务于此。
      * <p>
      * 为什么把状态守卫写进 WHERE，而不是先在 service 里查一次再判状态：
      * 后者是 check-then-act，两步之间这个拍品可能已被开拍，
      * 于是会误删一个正在竞拍的拍品。单条带条件的 DELETE 由 MySQL 行锁保证原子。
      * <b>“用一条语句同时完成判定与动作”</b> —— 这一原则在阶段1-3 的 Redis Lua
      * 出价上是同一个思想在另一个尺度上的应用，区别只是行锁换成了单线程串行。
-     * 本项目会反复使用这个模式：能合并成一次原子操作就不要拆成两步。
      */
-    int deleteIfNotStarted(Long goodsId);
+    int deleteAnyIfNotStarted(Long goodsId);
 
     /**
-     * 商家编辑自己拍品的可编辑列，带乐观锁。
+     * 商家删除：仅删除<b>属于自己</b>且未开始的拍品。
      * <p>
-     * 注意方法名里的 bySeller：它<b>刻意不包含</b> status / current_price / top_user_id。
-     * 这是权限边界在数据层的表达 —— 竞拍引擎写这些列，商家不能写。
-     * 如果做成一个"什么都允许的 update(goods)"，商家传个 status=3 就能把自己标记为已成交。
-     * <b>接口的字段白名单是第一道防线，而不是前端不给输入框。</b>
+     * 与 deleteAnyIfNotStarted 分成两个方法，而不是一个方法用 sellerId=null 兼职表达"任意"：
+     * null 若被误传，商家就能删别人的拍品 —— 失败方向必须是"多拦"而不是"漏放"。
+     * 显式的两个方法名让归属意图在调用处一目了然，service 按角色选择其一。
+     * seller_id 与 status 同写 WHERE，判定与动作处于同一行锁临界区。
+     */
+    int deleteOwnIfNotStarted(@Param("goodsId") Long goodsId, @Param("sellerId") Long sellerId);
+
+    /**
+     * 编辑自己拍品的可编辑列，带乐观锁与归属守卫。
+     * <p>
+     * 注意方法名里的 bySeller，它有两层含义：
+     * 1. SET 子句<b>刻意不包含</b> status / current_price / top_user_id ——
+     *    竞拍引擎写这些列，商家不能写（字段白名单）；
+     * 2. WHERE 子句带 seller_id（1-1/d 补）—— 只能改自己的拍品，
+     *    商家 A 改商家 B 的拍品会命中 0 行，由 service 翻译成 403。
+     *    运营也不例外：改内容只认自己，运营的特权仅在删除（下架）一侧。
+     * <b>接口的字段白名单 + 归属守卫是第一道防线，而不是前端不给输入框。</b>
      */
     int updateEditableBySeller(AuctionGoods auctionGoods);
 
@@ -81,4 +97,93 @@ public interface AuctionGoodsMapper {
      * 前端显示"共 42 条"却翻不出第 3 页。落地手段是 XML 里抽出的 pageWhere 片段。
      */
     List<AuctionGoods> selectPage(AuctionGoodsPageQuery query);
+
+    /**
+     * 开拍：0未开始 → 1竞拍中，一次性写全开拍时刻的字段（r5）。
+     * <p>
+     * 归属（seller_id）与状态（status=0）守卫都写进 WHERE，与 update/delete 同款：
+     * 并发双击开拍只有一个命中，另一个 rows=0 走归因。current_price 重置为 start_price
+     * （创建时已相等，但开拍是计价的权威起点，显式重置表达业务语义）。
+     * 三个时间全用 DB 的 NOW(3)，planned_end_time 由 duration_seconds 算出 ——
+     * 时钟权威只有一个，不在 Java 侧 now()（理由见 r2 的 startByAnchor）。
+     */
+    int startBySeller(@Param("goodsId") Long goodsId, @Param("sellerId") Long sellerId);
+
+    /**
+     * 统计某房间"竞拍中"（status=1）的拍品数，供开拍的互斥校验（r5）。
+     * 走 idx_room_status (room_id, status)：两个等值条件正好是索引前两列。
+     */
+    long countBiddingByRoom(@Param("roomId") Long roomId);
+
+    /**
+     * 落锤候选（1-6）：竞拍中且计划结束时刻已过的拍品。
+     * <p>
+     * 【为什么条件是 planned_end_time <= NOW(3)，而不是别的】
+     * planned_end_time 是开拍时由 DB 的 NOW(3) 写下的，与它比较当然也用 DB 时钟；
+     * 而"现在到底能不能冻结"由 Lua 用应用时钟判定（与出价同一时钟源）。
+     * 两个时钟若有偏差，后果是"晚一点"而不是"漏"：扫到了但 Lua 说未到期，
+     * 下一轮还会扫到 —— 因为 planned_end_time 不回写（实体注释：开拍时写入且不再修改）。
+     * <p>
+     * 【为什么顺延中的拍品会被反复扫到】
+     * 防绝杀顺延只改 Redis 的 endMillis，不回写本列，所以它永远满足本条件，
+     * 只是每轮被 Lua 回一个 NOT_DUE。批量上限要为此留余量。
+     * <p>
+     * 走 idx_status_planned_end (status, planned_end_time)：status 等值 + planned_end_time 范围 + 同列排序，
+     * 索引有序，零 filesort。
+     *
+     * @param limit 单轮最多取几件
+     */
+    List<AuctionGoods> selectDueForSettle(@Param("limit") int limit);
+
+    /**
+     * 待恢复（1-6）：已冻结但第二段（成交/流拍）尚未完成的拍品，status=2。
+     * <p>
+     * 不带时间条件：结算中是"已经到期、只差把结果写完"的中间态，
+     * 它本来就不该有时间窗口 —— 卡在这一步的拍品必须被尽快推完。
+     * 同样走 idx_status_planned_end 的 status 前缀。
+     *
+     * @param limit 单轮最多取几件
+     */
+    List<AuctionGoods> selectSettling(@Param("limit") int limit);
+
+    /**
+     * 落锤第一段（1-6）：竞拍中 → 结算中，并回写 Lua 给出的结算快照。
+     * <p>
+     * 【为什么守卫 status=1 写进 WHERE】
+     * 多实例同时扫到同一件拍品时，Lua 侧只有一个能拿到快照（其余 NOT_FOUND），
+     * 这里再兜一层：命中 0 行说明 DB 状态已不是竞拍中，本次回写作废。
+     * 判定与动作同处一个行锁临界区，与本 Mapper 其余写操作同款。
+     * <p>
+     * actual_end_time 用 NOW(3)：落锤时刻的时钟权威仍然是 DB，与开拍一致。
+     *
+     * @param currentPrice 成交价（无人出价时为起拍价）
+     * @param topUserId    最高出价人，无人出价时为 null
+     * @param topBidTime   最新有效出价时刻，无人出价时为 null
+     * @param bidCount     有效出价次数
+     * @param extendCount  防绝杀顺延生效次数
+     * @return 影响行数；0 表示状态守卫未命中
+     */
+    int markSettling(@Param("goodsId") Long goodsId,
+                     @Param("currentPrice") BigDecimal currentPrice,
+                     @Param("topUserId") Long topUserId,
+                     @Param("topBidTime") LocalDateTime topBidTime,
+                     @Param("bidCount") Integer bidCount,
+                     @Param("extendCount") Integer extendCount);
+
+    /**
+     * 落锤第二段（1-6）：结算中 → 已成交/已流拍。
+     * <p>
+     * 【为什么守卫是 status=2 而不是 status=1】
+     * 第二段只能从结算中出发。命中 0 行说明别的实例已经把它推完了（并发下的正常情形），
+     * 或者是第一段还没成功 —— 两种都不该报错，由调用方记 DEBUG 跳过。
+     * <p>
+     * 【为什么 SQL 里还要限 finalStatus 只能取 3 或 4】
+     * 终态写错等于把拍品推进一个不存在的状态，而这种错误在业务层很难被拦住
+     * （参数是个 int）。把取值范围写进 WHERE，失败方向就是"命中 0 行"而不是"写脏数据"。
+     *
+     * @param goodsId     拍品
+     * @param finalStatus 终态：3 已成交 / 4 已流拍
+     * @return 影响行数；0 表示状态守卫未命中（已被别处推完）
+     */
+    int finishSettle(@Param("goodsId") Long goodsId, @Param("finalStatus") int finalStatus);
 }

@@ -14,14 +14,60 @@
     <description>直播间域：开播下播、房间详情、在线人数</description>
 
     <!--
-      当前只有实体，依赖跟着代码长，不提前堆。
-      阶段1-2 写开播/下播时会补 mybatis、spring-web、livebid-common，
-      以及需要查拍品时补 livebid-api（注意：是 api，绝不是 livebid-auction）。
+      依赖原则与 livebid-auction 的 pom 完全一致：只声明编译期真正需要的 API，
+      Web 容器、校验实现、JSON 运行时统一由启动模块 livebid-app 决定。
+      阶段0 留的注释「等开播/下播时再补」在此兑现（1-2/r1）。
     -->
     <dependencies>
+        <!-- 统一返回体 Result、结果码契约 ResultCode、业务异常 BusinessException -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-common</artifactId>
+        </dependency>
+
+        <!--
+          跨域契约：CurrentUserApi / CurrentUser。创建房间要取「当前登录人」当主播，
+          room 不能依赖 user 域（业务模块互不依赖），只依赖契约，
+          运行期由 app 把 user 域的实现注入进来 —— 与 auction 修 IDOR 时同一套架构。
+        -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-api</artifactId>
+        </dependency>
+
+        <!-- 只提供 @RestController 等注解，不含 Tomcat 与 MVC 运行时 -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-web</artifactId>
+        </dependency>
+
+        <!-- DTO 约束注解。只引 API 不引实现，实现由 app 的 starter-validation 提供 -->
+        <dependency>
+            <groupId>jakarta.validation</groupId>
+            <artifactId>jakarta.validation-api</artifactId>
+        </dependency>
+
+        <!-- @Mapper / @Param，传递引入 spring-context（@Service）与 spring-jdbc（DuplicateKeyException） -->
+        <dependency>
+            <groupId>org.mybatis.spring.boot</groupId>
+            <artifactId>mybatis-spring-boot-starter</artifactId>
+        </dependency>
+
+        <!-- 实体上的 @JsonFormat 需要它 -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-annotations</artifactId>
+        </dependency>
+
+        <!--
+          只为 RoomController 分页接口上的 @ParameterObject（把查询对象展开成独立参数写进文档）。
+          它是 starter-common、会传递带入运行期实现，与本模块「只引 API」原则相左，
+          但不加的代价是每个 GET 列表接口的文档都是错的 —— 取舍过程见 auction pom 同款注释。
+        -->
+        <dependency>
+            <groupId>org.springdoc</groupId>
+            <artifactId>springdoc-openapi-starter-common</artifactId>
+            <optional>true</optional>
         </dependency>
 
         <dependency>

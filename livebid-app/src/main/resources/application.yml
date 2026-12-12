@@ -81,9 +81,133 @@ logging:
     # 抬到 error 不会漏东西：真出故障时兜底 handler 已经用 ERROR + 完整堆栈记过了。
     org.springframework.web.servlet.mvc.method.annotation.ExceptionHandlerExceptionResolver: error
   file:
-    # 日志文件位置。仓库里没有 .gitignore 排除它，跑过一段后记得手动清掉 logs/ 和 target/，
-    # 否则它们会混进 git status 里把真正需要看的改动淹没。
+    # 日志文件位置。相对路径，而工作目录是启动模块目录，所以实际落在 livebid-app/logs/。
+    # 已被根级 .gitignore 的 logs/ 与 *.log 排除，不会再混进 git status。
+    #
+    # ★ 阶段0-6 起有了 logback-spring.xml，这个键的作用方式变了：
+    #   它不再由 Boot 自动应用，而是被 XML 里的
+    #   <springProperty source="logging.file.name"> 读走。改这里就能改路径，
+    #   而且**只能改这里** —— XML 里没有硬编码的副本，两处不会漂移。
     name: logs/livebid.log
+
+# ---------------------------------------------------------------------------
+# actuator 运维端点（阶段0-6/2）
+# ---------------------------------------------------------------------------
+management:
+  endpoints:
+    web:
+      exposure:
+        # ★ 白名单，绝不写 "*"。有两个端点的危险程度值得单独记一笔：
+        #   /actuator/env      列出全部配置属性。Boot 会对 key 里含 password/secret/key
+        #                      的值做脱敏，但脱敏靠的是**关键字匹配**：
+        #                      一个叫 spring.datasource.pwd 的属性就直接漏出去了。
+        #   /actuator/heapdump 下载整个 JVM 堆的快照。数据库密码、将来的 JWT 签名
+        #                      密钥、用户数据全在堆里且是明文 —— 这不是「信息泄漏」，
+        #                      是把整个进程的内存交出去。
+        # 只暴露真正需要的：health 给探活，metrics 给观测。
+        # info 刻意不加：它需要额外配 build-info 或 info.* 属性才有内容，
+        # 否则会暴露一个永远返回 {} 的空端点。
+        include: health,metrics
+  endpoint:
+    health:
+      # 默认是 never，只返回 {"status":"UP"} —— 出故障时看不到是哪个组件挂了，
+      # 等于没有诊断信息。改成 always 后能看到 db / redis / diskSpace / ping 各自的状态。
+      #
+      # ★ 已知且刻意保留的现象：Redis 尚未启动（6379 未监听），而 classpath 上有
+      #   spring-boot-starter-data-redis，actuator 会自动注册 RedisHealthIndicator，
+      #   于是本端点返回 DOWN + HTTP 503。
+      #   不用 management.health.redis.enabled=false 去掩盖它，三个理由：
+      #     1. 关掉之后，将来 Redis 真挂了也看不见 —— 探活失去意义；
+      #     2. DOWN 恰好证明 actuator 与 health indicator 都真的生效了，
+      #        这比一个永远 UP 的假绿灯有价值得多；
+      #     3. Redis 装好后它会自动变 UP，不需改任何配置。
+      #   连带影响：在 Redis 就绪之前，**不要拿 /actuator/health 当启动判据**，
+      #   仍用日志里的 Started LivebidApplication + 8080 Listen（见开发日志的验收铁律）。
+      show-details: always
+      # ★ 阶段1-1/c 实测修正：原注释承诺「接入 JWT 后改 when-authorized」，
+      # 但前提不成立 —— when-authorized 依赖 Spring Security 的授权机制，
+      # 本工程是自写过滤器链、没引它，这个值会静默退化成 never，
+      # 变成一个撒谎的配置。实际做法分两层：
+      #   开发环境保持 always（本机方便，验 Redis 那次就靠它）；
+      #   生产在文件末尾的 prod 文档块覆盖成 never（探活只给总状态）；
+      #   /actuator/** 里除 health 外一律由 JwtAuthFilter 要求运营角色令牌。
+
+# ---------------------------------------------------------------------------
+# 接口文档 springdoc（阶段0-6/3）
+# ---------------------------------------------------------------------------
+# 启动后两个地址自动可用：
+#   /v3/api-docs      OpenAPI 3 的 JSON 原文（给工具吃：Postman/Apifox 导入、前端代码生成）
+#   /swagger-ui.html  浏览器里可交互的文档页（给人看，能直接发请求）
+#
+# 版本 3.0.3 的选择依据写在父 pom 的 dependencyManagement 处（按 Boot 的 minor 线配对）。
+springdoc:
+  api-docs:
+    # 这个开关是 prod 关闭文档的总闸。置 false 后 /v3/api-docs 的 handler 根本不注册，
+    # 请求返回 404 —— 不是「返回空文档」，也不是「返回 403 提示存在但不可访问」。
+    # 404 更好：403 本身就泄露了「这个服务装着 springdoc」这条信息。
+    enabled: true
+  swagger-ui:
+    # 操作按字母序排列。默认的 as-is（按代码声明顺序）会让文档结构随
+    # 控制器里方法的上下移动而变，对比两个版本的文档时全是噪音。
+    operations-sorter: alpha
+    tags-sorter: alpha
+    # 默认 list：一进页面就把所有接口连同参数表全部展开。
+    # 阶段1 之后接口数量会上到几十个，展开成一面墙反而找不到东西。
+    doc-expansion: none
+  # 不配 packages-to-scan / paths-to-match 去限制扫描范围：
+  #   阶段4 拆成 5 个服务时包结构会整体搬家，写死扫描范围就变成一处
+  #   「拆服务后文档莫名其妙少了一半」的隐藏故障点。默认扫全部 @RestController 即可。
+  # 另：springdoc.show-actuator 默认就是 false，/actuator/** 不会出现在文档里，无需显式配置。
+
+# ---------------------------------------------------------------------------
+# JWT（阶段1-1/b）
+# ---------------------------------------------------------------------------
+jwt:
+  # 签名密钥，与 DB_PASSWORD 同一路数：环境变量、不进代码仓。
+  # 刻意不给缺省值（不写 ${JWT_SECRET:xxx}）。
+  # ★ 注意一个实测过的坑：@ConfigurationProperties 绑定对解析不了的占位符
+  #   是【静默保留原文】的（@Value 才会立即报错），所以「没设环境变量」
+  #   不会在这里失败，而是由 JwtTokenProvider 构造器里的显式自检接住
+  #   （识别 "${" 开头与长度不足，抛带中文说明的 IllegalStateException）。
+  # 本机配置（一次性，与 DB_USERNAME 同批）：
+  #   [Environment]::SetEnvironmentVariable('JWT_SECRET','<至少32字节的随机串>','User')
+  # HS256 要求密钥 ≥ 256bit（32 字节），这是 RFC 7518 的硬下限。
+  secret: ${JWT_SECRET}
+  # 访问令牌有效期。Spring 的 Duration 绑定：2h / 90m / 7200s 都合法。
+  # 为什么是 2h：令牌泄露后的可用窗口就这么长；再短会逼前端频繁重新登录。
+  # 续期机制（refresh token）是独立切片，见开发日志遗留项。
+  access-token-ttl: 2h
+
+# ---------------------------------------------------------------------------
+# 防绝杀顺延（阶段1-3/b6）
+# ---------------------------------------------------------------------------
+# 规则：出价被接受时，若距结束不足 protect-window，就把结束时刻推到「现在 + protect-window」；
+# 但最多只能推到「原始结束时刻 + max-extend」。两个值在开拍时写进 Redis 热态，由 Lua 自己读。
+# protect-window 设为 0 即关闭顺延。
+auction:
+  anti-snipe:
+    # 保护窗口。15 秒：足够让对手看清"有人加价了"并再出一手，又不至于把一场拍卖拖成拉锯战。
+    protect-window: 15s
+    # 顺延总上限。120 秒：两人轮流出价也不会让拍卖无限延长，到顶后结束时刻不再变化。
+    max-extend: 120s
+
+  # 延时落锤（阶段1-6）
+  settle:
+    # 扫描间隔（毫秒）。到期后最多晚一个间隔落锤；调小则每秒多几次索引查询。
+    # 同时用作首轮延迟：Lua 函数库在 ApplicationReadyEvent 才由 BidFunctionLoader 加载，
+    # 首轮不延迟会撞上"函数库还没注册"。
+    #
+    # ★ 这一项刻意用毫秒数而不是 Duration：@Scheduled 的 fixedDelayString 只认纯毫秒数
+    #   或 ISO-8601（PT1S）。若绑定成 Duration，运维写 "1s" 完全合法，
+    #   而调度器拿到原始串 "1s" 会在启动时抛 NumberFormatException ——
+    #   一个"配置看着没问题、应用却起不来"的陷阱。
+    scan-interval-ms: 1000
+    # 单轮最多处理几件。顺延中的拍品每轮都会命中扫描条件（顺延只改 Redis 不回写
+    # planned_end_time），所以批量要为此留余量。
+    batch-size: 100
+    # 落锤后排名 ZSet 的保留时长。前端还要展示最终榜单，但永久保留就是按拍品总数
+    # 线性增长的内存泄漏。
+    rank-ttl: 1h
 
 mybatis:
   # XML 位置。classpath*: 的星号不可省：
@@ -104,11 +228,61 @@ mybatis:
     map-underscore-to-camel-case: true
 
     # 把执行的 SQL 打到日志，开发期定位映射问题靠它。
-    # StdOutImpl 是直接 System.out（不走日志框架、无法按级别关掉），
-    # 生产环境必须删掉本行 —— 它会成为性能坑且无法治理。
-    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+    #
+    # ★ 阶段0-6 从 StdOutImpl 改为 Slf4jImpl，还掉本行旧注释自己记的那笔债
+    #   （旧注释写的是「生产环境必须删掉本行」—— 靠人记得删的配置，迟早会被忘记）。
+    #
+    # StdOutImpl 直接走 System.out，绕过整个日志框架，后果是：
+    #   SQL 不进日志文件（只出现在 mvn 的 stdout 里）、无法按级别关闭、
+    #   无法脱敏、无法异步，且多线程下会与 logback 的输出交错成乱序。
+    #
+    # Slf4jImpl 让 MyBatis 把 SQL 交给 slf4j，logger 名就是 Mapper 接口的全限定名、
+    # 级别为 DEBUG。于是治理能力从「删配置行」变成「调级别」：
+    #   开发期 logging.level.com.chaos.livebid=debug 能看到 SQL，
+    #   生产期调成 info 就自动闭嘴，不改代码、不动本行。
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
 
     # 查到的列为 NULL 时也调用 setter。
     # 不开的话 Map 类型的结果集会缺失该 key，前端取不到字段；
     # 对强类型实体影响不大，但开了行为更可预测
     call-setters-on-nulls: true
+
+# ===========================================================================
+# profile 专属配置（多文档 YAML）
+# ===========================================================================
+# 从这一行的 --- 开始是一个**独立的配置文档**，只在 prod profile 激活时生效。
+# --- 之后出现的任何键都属于这个文档，所以它必须放在文件最末尾 ——
+# 若把 --- 写在中间，后面所有主配置都会被划进 prod 文档，开发环境下整份失效。
+# 这是多文档 YAML 最容易踩的坑，且失败方式是静默的（只是配置没生效）。
+---
+spring:
+  config:
+    activate:
+      on-profile: prod
+
+# 【生产环境必须关掉接口文档】
+# 一份 OpenAPI JSON 里包含：全部接口路径、HTTP 方法、每个参数的名字与类型、
+# Bean Validation 的约束（等于告诉攻击者「密码长度上限是 32」这类爆破边界）、
+# 以及内部 DTO 的完整字段结构。这是免费的攻击面测绘，没有理由公开。
+#
+# 两个开关都要关，只关一个的结果不一样：
+#   只关 api-docs  -> swagger-ui 页面还能打开，但加载不到数据，显示一个报错页。
+#                     这个页面本身就证明了「服务装着 springdoc」，信息照样漏。
+#   只关 swagger-ui -> /v3/api-docs 仍然返回完整 JSON，等于没关。
+# 两个都关，两条路径都是 404。
+#
+# 注意这只是不注册端点，jar 仍在 classpath 上。真要彻底移除得靠 Maven profile
+# 做依赖级别的排除 —— 但那会让「prod 构建产物」与「dev 构建产物」不是同一个 jar，
+# 违背「测什么就上什么」的发布原则，不值得。404 已经足够。
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
+# 探活是匿名请求，但生产不该把组件详情（数据库/Redis 版本、磁盘余量）给出去。
+# 开发环境的 always 在这里被覆盖成 never；理由见主配置里 management 段的注释。
+management:
+  endpoint:
+    health:
+      show-details: never

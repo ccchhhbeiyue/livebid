@@ -1,38 +1,57 @@
 package com.chaos.livebid.auction.service.impl;
 
+import com.chaos.livebid.api.CurrentUser;
+import com.chaos.livebid.api.CurrentUserApi;
+import com.chaos.livebid.api.RoomCommandApi;
+import com.chaos.livebid.api.RoomQueryApi;
 import com.chaos.livebid.auction.api.AuctionResultCode;
+import com.chaos.livebid.auction.config.BidAntiSnipeProperties;
 import com.chaos.livebid.auction.dto.AuctionGoodsPageQuery;
 import com.chaos.livebid.auction.dto.AuctionGoodsSaveRequest;
 import com.chaos.livebid.auction.entity.AuctionGoods;
 import com.chaos.livebid.auction.mapper.AuctionGoodsMapper;
+import com.chaos.livebid.auction.redis.BidHotStateStore;
 import com.chaos.livebid.auction.service.AuctionGoodsService;
+import com.chaos.livebid.auction.util.MoneyUtils;
 import com.chaos.livebid.common.api.CommonResultCode;
 import com.chaos.livebid.common.api.PageResult;
 import com.chaos.livebid.common.exception.BusinessException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+import java.time.ZoneId;
 
 /**
  * 拍品服务实现。
  * <p>
  * 【为什么用构造器注入而不是 @Autowired 字段注入】四条理由，按重要性排：
  * 1. 不可变：字段能声明 final，依赖一旦装配就不会被改，也不会出现"运行到一半才发现没注入"；
- * 2. 可测试：单元测试里 new AuctionGoodsServiceImpl(mockMapper) 即可，
+ * 2. 可测试：单元测试里 new AuctionGoodsServiceImpl(mockMapper, mockCurrentUserApi) 即可，
  *    字段注入必须拉起 Spring 容器或反射塞值，测试成本差一个量级；
  * 3. 依赖超限可见：构造器参数列表长到难看，是"这个类职责过重"的最早信号，
  *    字段注入会把同样的信号藏起来，直到类膨胀到一千行；
  * 4. 失败提前：循环依赖在构造期就会抛 BeanCurrentlyInCreationException 明确指出问题，
  *    字段注入靠 Spring 的三级缓存把循环悄悄兜住，把设计缺陷留到运行期慢慢发作。
  * <p>
- * 【本阶段刻意没做的事】
- * - sellerId 目前直接取自请求体。这意味着任何人都能往别人的房间挂拍品（IDOR，越权直接对象引用）。
- *   修复前提是"服务端知道调用者是谁"，即阶段1-1 的 JWT 鉴权。届时这里必须改成
- *   从 SecurityContext 取当前登录用户，并校验其对该 roomId 的所有权 —— 而不是信任 body。
- *   这是本文件当前唯一的已知安全缺口，注释留在这里是为了不让它被后续的改动淹没。
- * - roomId 的存在性没校验，而本库刻意不建外键，所以往不存在的房间挂拍品
- *   会静默产生一条孤儿数据（已知一致性缺口，详见 AuctionGoodsSaveRequest.roomId 的注释）。
- *   补它需要跨模块查 room 域，而业务模块之间禁止直接依赖，
- *   必须先经 livebid-api 定义接口，阶段1-2 建好 room 域后再接。
+ * 【归属与权限：1-1/d 已修】
+ * sellerId 不再取自请求体，而由 CurrentUserApi 从当前登录人取 —— IDOR 缺口已堵死。
+ * 写操作权限矩阵：观众(role0)一律 403；商家(role1)增删改只认自己；
+ * 运营(role2)可下架任何拍品（删除侧），但改内容仍只认自己。
+ * 归属守卫写进 SQL 的 WHERE（seller_id），与状态守卫同处一个行锁临界区，
+ * 命中 0 行再由点查归因翻译成精确业务码 —— 沿用本文件"先写后查"的一贯模式。
+ * <p>
+ * 【roomId 存在性校验：1-2/r4 已接】
+ * 本库刻意不建外键，参照完整性由应用层兜底：add/update 都经 RoomQueryApi
+ * （契约在 api、实现在 room 域）验证房间存在，不存在则 40001 +
+ * "所属直播间不存在"—— 孤儿拍品的缺口已堵（详见 validateRoomExists）。
+ * <p>
+ * 【开拍：1-2/r5】start() 是第一个跨域"写"协作 —— RoomQueryApi.isLiving 读房间状态、
+ * RoomCommandApi.updateCurrentGoods 回写当前拍品，两个写（拍品状态 + 房间当前拍品）
+ * 由 @Transactional 包成一个本地事务；开拍只认卖家本人、房间须直播中、同房互斥
+ * （三个语义均用户拍板，详见 start 注释）。
  */
 @Slf4j
 @Service
@@ -42,15 +61,36 @@ public class AuctionGoodsServiceImpl implements AuctionGoodsService {
     private static final int STATUS_NOT_STARTED = 0;
 
     private final AuctionGoodsMapper auctionGoodsMapper;
+    private final CurrentUserApi currentUserApi;
+    private final RoomQueryApi roomQueryApi;
+    private final RoomCommandApi roomCommandApi;
+    private final BidHotStateStore bidHotStateStore;
+    private final BidAntiSnipeProperties antiSnipeProperties;
 
-    public AuctionGoodsServiceImpl(AuctionGoodsMapper auctionGoodsMapper) {
+    public AuctionGoodsServiceImpl(AuctionGoodsMapper auctionGoodsMapper,
+                                   CurrentUserApi currentUserApi,
+                                   RoomQueryApi roomQueryApi,
+                                   RoomCommandApi roomCommandApi,
+                                   BidHotStateStore bidHotStateStore,
+                                   BidAntiSnipeProperties antiSnipeProperties) {
         this.auctionGoodsMapper = auctionGoodsMapper;
+        this.currentUserApi = currentUserApi;
+        this.roomQueryApi = roomQueryApi;
+        this.roomCommandApi = roomCommandApi;
+        this.bidHotStateStore = bidHotStateStore;
+        this.antiSnipeProperties = antiSnipeProperties;
     }
 
     @Override
     public Long add(AuctionGoodsSaveRequest request) {
+        CurrentUser user = currentUserApi.require();
+        requireNonAudience(user);
+
         AuctionGoods goods = request.toEntity();
+        // sellerId 取自当前登录人，而非请求体 —— 这是 1-1/d 堵死 IDOR 的关键一行。
+        goods.setSellerId(user.userId());
         validateCrossField(goods);
+        validateRoomExists(goods.getRoomId());
 
         // 业务不变量：新建即未开始，当前价等于起拍价。
         // 注意这两行不再是"防御客户端传来的 status"—— DTO 里根本没有这个字段，
@@ -97,13 +137,17 @@ public class AuctionGoodsServiceImpl implements AuctionGoodsService {
         if (goodsId == null) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST, "goodsId 不能为空");
         }
-        int rows = auctionGoodsMapper.deleteIfNotStarted(goodsId);
+        CurrentUser user = currentUserApi.require();
+        requireNonAudience(user);
+
+        // 运营可下架任何拍品（不限归属），商家只能删自己的。两条显式 SQL，按角色选其一。
+        int rows = user.isOperator()
+                ? auctionGoodsMapper.deleteAnyIfNotStarted(goodsId)
+                : auctionGoodsMapper.deleteOwnIfNotStarted(goodsId, user.userId());
         if (rows == 0) {
-            throw auctionGoodsMapper.selectById(goodsId) == null
-                    ? new BusinessException(AuctionResultCode.GOODS_NOT_FOUND)
-                    : new BusinessException(AuctionResultCode.GOODS_ALREADY_STARTED);
+            throw diagnoseDeleteFailure(goodsId, user);
         }
-        log.info("拍品已删除 goodsId={}", goodsId);
+        log.info("拍品已删除 goodsId={}, byUserId={}", goodsId, user.userId());
     }
 
     @Override
@@ -111,6 +155,9 @@ public class AuctionGoodsServiceImpl implements AuctionGoodsService {
         if (goodsId == null) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST, "goodsId 不能为空");
         }
+        CurrentUser user = currentUserApi.require();
+        requireNonAudience(user);
+
         // 乐观锁版本号缺失必须在这里拦住，不能放进 SQL。
         // 因为 "WHERE version = NULL" 在 SQL 里恒不成立（NULL 上的比较结果是 UNKNOWN 而非 TRUE），
         // 传了 null 会得到 rows=0，然后被下面的分支误报成"版本冲突"，
@@ -124,34 +171,157 @@ public class AuctionGoodsServiceImpl implements AuctionGoodsService {
         AuctionGoods goods = request.toEntity();
         // ID 只取自路径参数。DTO 里没有 goodsId 字段，body 无法参与这个决定
         goods.setGoodsId(goodsId);
+        // 归属守卫：seller_id 取自登录人，写进 UPDATE 的 WHERE。改内容只认自己，
+        // 运营也不例外（运营特权仅在删除侧）。
+        goods.setSellerId(user.userId());
         validateCrossField(goods);
+        validateRoomExists(goods.getRoomId());
 
         int rows = auctionGoodsMapper.updateEditableBySeller(goods);
         if (rows == 0) {
-            throw diagnoseUpdateFailure(goodsId);
+            throw diagnoseUpdateFailure(goodsId, user);
         }
         log.info("拍品已更新 goodsId={}", goodsId);
     }
 
     /**
-     * UPDATE 返回 0 行时的原因判定，把原先混叠的三种情况拆成三个不同的业务码。
+     * 开拍（r5）。用户拍板的三个语义全部落在这里：
+     * 房间必须直播中、同房互斥（一次只拍一个）、开拍只认卖家本人（运营也 403）。
      * <p>
-     * 判定顺序即优先级：先判存在（最确定），再判状态（业务上不可逆），
-     * 剩下的才归因于版本冲突。这个顺序不能颠倒 ——
-     * 若先看版本，一个已开拍的拍品会同时满足"版本也变了"，
-     * 于是给出"请刷新重试"的提示，而用户刷新多少次都不可能成功。
+     * 【为什么这里先查拍品，而 delete/update 是先写后查】
+     * delete/update 的守卫（seller_id + status）能整条写进 WHERE，不需要先读。
+     * 但开拍要拿 roomId 去做两件跨域/跨表的前置校验 —— 房间是否直播中（问 room 域）、
+     * 同房是否已有竞拍中拍品（查本域另一批行）。这两个校验必须在改状态<b>之前</b>完成，
+     * 否则改完才发现房间没开播就得回滚。所以先 selectById 拿到 roomId 与归属/状态，
+     * 校验通过后再用带守卫的 UPDATE 落地 —— 状态守卫仍在 WHERE 里，
+     * 先查后写的并发窗口由它兜住（两个并发开拍只有一个能命中 status=0）。
+     * <p>
+     * 【@Transactional 的范围】从第一个写到最后一个写：改拍品状态 + 回写房间当前拍品。
+     * 前面的只读校验（selectById / isLiving / countBiddingByRoom）也在事务内，
+     * 但它们是快照读，不影响正确性；真正需要原子的是末尾两个写。
+     */
+    @Override
+    @Transactional
+    public void start(Long goodsId) {
+        if (goodsId == null) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST, "goodsId 不能为空");
+        }
+        CurrentUser user = currentUserApi.require();
+        requireNonAudience(user);
+
+        // 1. 先查拍品：拿 roomId，并做存在/归属/状态归因（顺序即优先级：存在→归属→状态）
+        AuctionGoods goods = auctionGoodsMapper.selectById(goodsId);
+        if (goods == null) {
+            throw new BusinessException(AuctionResultCode.GOODS_NOT_FOUND);
+        }
+        // 开拍只认卖家本人，运营也不例外（经营决策，与 r2 开播同源）
+        if (!goods.getSellerId().equals(user.userId())) {
+            throw new BusinessException(CommonResultCode.FORBIDDEN, "无权开拍他人的拍品");
+        }
+        if (goods.getStatus() == null || goods.getStatus() != STATUS_NOT_STARTED) {
+            throw new BusinessException(AuctionResultCode.GOODS_ALREADY_STARTED);
+        }
+
+        // 2. 跨域前置：房间必须直播中（不存在也归到这里，契约层 isLiving 已合并两种情形）
+        Long roomId = goods.getRoomId();
+        if (!roomQueryApi.isLiving(roomId)) {
+            throw new BusinessException(AuctionResultCode.GOODS_ROOM_NOT_LIVING);
+        }
+        // 3. 域内互斥：同房不能有两个竞拍中（current_goods_id 单值语义）
+        if (auctionGoodsMapper.countBiddingByRoom(roomId) > 0) {
+            throw new BusinessException(AuctionResultCode.GOODS_ROOM_BUSY);
+        }
+
+        // 4. 带守卫写：并发双击只一个命中。rows=0 只可能是先查后写窗口内被抢先开拍
+        int rows = auctionGoodsMapper.startBySeller(goodsId, user.userId());
+        if (rows == 0) {
+            throw new BusinessException(AuctionResultCode.GOODS_ALREADY_STARTED);
+        }
+
+        // 5. 回写房间当前拍品（跨域命令，带 status=1 守卫做并发兜底）。
+        //    命中 0 行说明校验后房间被并发下播 —— 抛异常让 @Transactional 回滚第 4 步的开拍。
+        int roomRows = roomCommandApi.updateCurrentGoods(roomId, goodsId);
+        if (roomRows == 0) {
+            throw new BusinessException(AuctionResultCode.GOODS_ROOM_NOT_LIVING);
+        }
+
+        // 6. 播种 Redis 竞拍热态（b2）。endMillis 用 DB 算出的 planned_end_time ——
+        //    时钟权威只有 DB，不在 Java 侧 now()+duration（多实例时钟漂移会让出价窗口
+        //    判定与落锤判定对不上）。startBySeller 用 NOW(3) 写的时间 Java 侧拿不到，故重查一次。
+        //    （LocalDateTime 转 epoch 需定时区：假设应用与 DB 同时区（Asia/Shanghai），生产需统一。）
+        AuctionGoods started = auctionGoodsMapper.selectById(goodsId);
+        long startPriceFen = MoneyUtils.toFen(started.getStartPrice());
+        long stepPriceFen = MoneyUtils.toFen(started.getStepPrice());
+        long endMillis = started.getPlannedEndTime()
+                .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        // 防绝杀参数随热态一起播种（b6）：Lua 只能读 Redis、读不到应用配置，
+        // 且顺延规则属于平台规则、绝不能由调用方传入。maxEndMillis 是绝对封顶时刻，
+        // 所以在这里就把它算好（原始结束时刻 + 最大顺延），Lua 只需比较、不必再算。
+        long protectMillis = antiSnipeProperties.protectMillis();
+        long maxEndMillis = endMillis + antiSnipeProperties.maxExtendMillis();
+
+        // 事务提交后再播种：回滚就不播，避免留下一件"竞拍中热态"却对应一个没开拍的拍品。
+        // afterCommit 里 seed 自身吞异常（见 BidHotStateStore），不会因 Redis 抖动影响开拍响应。
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                bidHotStateStore.seed(goodsId, startPriceFen, stepPriceFen, endMillis,
+                        protectMillis, maxEndMillis);
+            }
+        });
+
+        log.info("拍品开拍 goodsId={}, roomId={}, sellerId={}, 竞拍截止epochMillis={}",
+                goodsId, roomId, user.userId(), endMillis);
+    }
+
+    /**
+     * UPDATE 返回 0 行时的原因判定，把混叠的四种情况拆成不同的业务码。
+     * <p>
+     * 判定顺序即优先级：存在 → 归属 → 状态 → 版本冲突。
+     * 归属插在状态之前：不是你的拍品，就不该让你知道它开拍没、版本几何（避免信息泄露）。
+     * 状态在版本之前：一个已开拍的拍品往往"版本也变了"，若先看版本会误报"请刷新重试"，
+     * 而用户刷新多少次都不可能成功。
      * <p>
      * 与 {@link #delete} 同理，点查发生在写失败之后，不构成竞态窗口。
      */
-    private BusinessException diagnoseUpdateFailure(Long goodsId) {
+    private BusinessException diagnoseUpdateFailure(Long goodsId, CurrentUser user) {
         AuctionGoods current = auctionGoodsMapper.selectById(goodsId);
         if (current == null) {
             return new BusinessException(AuctionResultCode.GOODS_NOT_FOUND);
+        }
+        if (!current.getSellerId().equals(user.userId())) {
+            return new BusinessException(CommonResultCode.FORBIDDEN, "无权修改他人的拍品");
         }
         if (current.getStatus() == null || current.getStatus() != STATUS_NOT_STARTED) {
             return new BusinessException(AuctionResultCode.GOODS_ALREADY_STARTED);
         }
         return new BusinessException(AuctionResultCode.GOODS_VERSION_CONFLICT);
+    }
+
+    /**
+     * DELETE 返回 0 行时的原因判定。判定顺序：存在 → 归属（运营跳过）→ 已开拍。
+     * 运营下架不限归属，所以它的 0 行只可能是"不存在"或"已开拍"；
+     * 商家则多一种"不是你的"。与 update 同理，点查在写失败之后，不构成竞态。
+     */
+    private BusinessException diagnoseDeleteFailure(Long goodsId, CurrentUser user) {
+        AuctionGoods current = auctionGoodsMapper.selectById(goodsId);
+        if (current == null) {
+            return new BusinessException(AuctionResultCode.GOODS_NOT_FOUND);
+        }
+        if (!user.isOperator() && !current.getSellerId().equals(user.userId())) {
+            return new BusinessException(CommonResultCode.FORBIDDEN, "无权删除他人的拍品");
+        }
+        return new BusinessException(AuctionResultCode.GOODS_ALREADY_STARTED);
+    }
+
+    /**
+     * 写操作的统一角色闸门：观众（含角色缺失）一律 403。
+     * 商家与运营都放行，更细的归属校验由各写操作自己做。
+     */
+    private void requireNonAudience(CurrentUser user) {
+        if (user.isAudience()) {
+            throw new BusinessException(CommonResultCode.FORBIDDEN, "观众无权操作拍品");
+        }
     }
 
     @Override
@@ -229,6 +399,30 @@ public class AuctionGoodsServiceImpl implements AuctionGoodsService {
                 && goods.getFixedPrice().compareTo(goods.getStartPrice()) < 0) {
             throw new BusinessException(AuctionResultCode.GOODS_PARAM_INVALID,
                     "一口价不得低于起拍价");
+        }
+    }
+
+    /**
+     * 房间存在性校验（1-2/r4）：堵住"往不存在的房间挂拍品"的孤儿数据缺口。
+     * <p>
+     * 【为什么经 RoomQueryApi 而不是直查 live_room 表】
+     * 本库刻意不建外键（理由见 V1 头注），参照完整性改由应用层兜底；
+     * 而 auction 直接查 room 的表等于绕过域边界焊死存储细节，
+     * 拆服务时这条 SQL 会变成跨库直连 —— 走 api 契约，阶段4 一对一换 Feign。
+     * <p>
+     * 【为什么用 40001 而不是 404】
+     * 不存在的是被引用的房间，不是拍品本身 —— 本质是"你提交的参数引用了
+     * 不存在的东西"，400 比 404 诚实。不引 RoomResultCode.ROOM_NOT_FOUND：
+     * 那在 room 模块里，引了就破业务模块互不依赖的铁律。
+     * 先例是跨字段校验（一口价低于起拍价）同样用 GOODS_PARAM_INVALID + 具体 msg。
+     * <p>
+     * 【校验顺序】本地规则（validateCrossField，零成本）先于跨域查询（一次点查），
+     * 代价递进；失败方向安全：查不到就当不存在，400 拦住而非静默放行。
+     */
+    private void validateRoomExists(Long roomId) {
+        if (!roomQueryApi.existsById(roomId)) {
+            throw new BusinessException(AuctionResultCode.GOODS_PARAM_INVALID,
+                    "所属直播间不存在");
         }
     }
 }

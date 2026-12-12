@@ -1,5 +1,6 @@
 package com.chaos.livebid.common.api;
 
+import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import lombok.Getter;
@@ -114,14 +115,26 @@ public class PageQuery {
      * 复现慢查询时还得手工换算偏移量。而"XML 里的 SQL 可以直接拿去 EXPLAIN"
      * 正是本项目选择 XML 而非注解 SQL 的理由之一。
      * <p>
-     * 【为什么这个方法放在入参类上是安全的】
-     * 阶段0-4 踩过：Jackson 会把任意 public getter 当成可序列化属性，
-     * 一个 {@code getHttpStatus()} 就让响应体凭空多出 {@code httpStatus} 字段。
-     * 同样的规则在这里<b>不构成风险</b>，因为 PageQuery 是入参、永远不会被序列化进响应。
-     * 但它的出参搭档 {@link PageResult} 就要严格遵守：那里每一个 public getter
-     * 都是一个对外承诺的字段，多一个就是改了一次 API 契约。
-     * <b>同一条规则，在入参对象上无害，在出参对象上致命。</b>
+     * 【为什么必须标 {@code @Schema(hidden = true)}】
+     * 本方法是派生值，没有对应的 setter，因此<b>客户端根本传不进来</b>
+     * （实测 {@code ?offset=999} 与 {@code ?bogus=1} 待遇相同：都被 Spring 静默丢弃，
+     * 返回 200、行为不变）。但 springdoc 会把任意 public getter 当成一个可传参数
+     * 写进文档，于是接口文档里凭空多出一个假的 {@code offset} 查询参数。
+     * <p>
+     * 这不是无害的噪音：前端若照文档用它做深翻页，会<b>静默地永远拿到第一页</b> ——
+     * 200、结构正常、数据也有，只是不是想要的那一页。文档说谎比没有文档更糟。
+     * <p>
+     * 【一条需要修正的旧结论】
+     * 此处原本写的是"PageQuery 是入参、永远不会被序列化进响应，所以多一个 public
+     * getter 不构成风险"。那句话对 Jackson 成立，但<b>漏算了一条通道</b>：
+     * 读取 getter 的从来不止一个框架 —— Jackson 读它拼出参、MyBatis 读它填
+     * {@code #{offset}}、springdoc 读它写文档。三者对"什么算一个属性"的判断各不相同，
+     * 而任何一个都可能在你不注意的时候把内部计算值变成对外契约。
+     * 所以准确的结论是：<b>public getter 在出参对象上致命，在入参对象上也不是零成本</b>。
+     * 出参搭档 {@link PageResult} 仍然严格遵守：那里每一个 public getter 都是一个
+     * 对外承诺的字段，多一个就是改了一次 API 契约。
      */
+    @Schema(hidden = true)
     public int getOffset() {
         return (pageNum - 1) * pageSize;
     }

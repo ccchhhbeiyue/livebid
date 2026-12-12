@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="com.chaos.livebid.auction.mapper.BidRecordMapper">
+
+    <!--
+      插入一条出价流水。
+      useGeneratedKeys + keyProperty：把自增 record_id 回填进入参对象，供日志/追溯用。
+
+      【server_time 为什么用 DB 的 NOW(3)，而不是 Java 传入的时刻】
+      时钟权威只有一个 —— DB。server_time 是缓存重放与出价排序的基准，若用各应用实例的
+      System.currentTimeMillis()，多实例时钟漂移会让"谁先谁后"错乱（同 r2/r5 的一贯做法）。
+      DATETIME(3) 的毫秒精度保证同一秒内几十次出价仍有稳定顺序。
+      注意：FCALL 传给 Lua 的 nowMillis 目前用应用时钟（出价窗口判定），生产环境需 NTP 统一
+      或改用 Redis TIME，b2 单机开发环境下两者一致，这个偏差留待 b5/b6 审视。
+
+      create_time 不列出：靠 DDL 的 DEFAULT CURRENT_TIMESTAMP(3) 自动生成。
+      prev_price / reject_reason / client_time 可空，被拒流水与幂等在 b3/b4 补齐写入。
+    -->
+    <insert id="insert" parameterType="com.chaos.livebid.auction.entity.BidRecord"
+            useGeneratedKeys="true" keyProperty="recordId">
+        INSERT INTO bid_record (request_id, goods_id, room_id, user_id, bid_price, prev_price,
+                                status, reject_reason, client_time, server_time)
+        VALUES (#{requestId}, #{goodsId}, #{roomId}, #{userId}, #{bidPrice}, #{prevPrice},
+                #{status}, #{rejectReason}, #{clientTime}, NOW(3))
+    </insert>
+
+    <!--
+      列清单抽成片段（与 AuctionGoodsMapper.xml 同款理由）：显式列名不受列顺序变化影响，
+      也避免 select * 把将来新增的大列拖进兜底查询。
+    -->
+    <sql id="baseColumns">
+        record_id, request_id, goods_id, room_id, user_id, bid_price, prev_price,
+        status, reject_reason, client_time, server_time, create_time
+    </sql>
+
+    <!--
+      落锤兜底（1-6）：热态意外丢失时，按流水重建"最高出价人 + 成交价"。
+
+      【为什么按 bid_price DESC 而不是 server_time】
+      b5 并发压测实测：server_time 是落库时刻，并发下落库顺序 ≠ Redis 里的执行顺序，
+      按时间取"最后一条"可能取到不是最高价的那条。价格严格递增（出价必须 ≥ 当前价 + 步长），
+      所以金额最高的那条必然就是最后一次被接受的出价，且金额唯一 —— 它才是权威。
+
+      record_id DESC 只是同价时的 tie-break（理论上不会同价，但全序确定才可复现）。
+      走 idx_goods_price (goods_id, bid_price DESC)，与 V1 预留的降级查询意图一致。
+    -->
+    <select id="selectTopValidByGoodsId" parameterType="java.lang.Long"
+            resultType="com.chaos.livebid.auction.entity.BidRecord">
+        SELECT
+        <include refid="baseColumns"/>
+        FROM bid_record
+        WHERE goods_id = #{goodsId}
+          AND status = 1
+        ORDER BY bid_price DESC, record_id DESC
+        LIMIT 1
+    </select>
+
+    <!--
+      落锤兜底（1-6）：有效出价条数，供回写 bid_count。
+      只数 status=1：被拒的出价不是成交依据，混进来会让 bid_count 大于实际生效次数。
+      走 idx_goods_server_time 的 goods_id 前缀（也可用 idx_goods_price，两个都能覆盖）。
+    -->
+    <select id="countValidByGoodsId" parameterType="java.lang.Long" resultType="long">
+        SELECT COUNT(*)
+        FROM bid_record
+        WHERE goods_id = #{goodsId}
+          AND status = 1
+    </select>
+
+</mapper>

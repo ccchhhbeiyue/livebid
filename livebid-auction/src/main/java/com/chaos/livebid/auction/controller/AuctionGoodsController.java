@@ -8,6 +8,7 @@ import com.chaos.livebid.common.api.PageResult;
 import com.chaos.livebid.common.api.Result;
 import jakarta.validation.Valid;
 import lombok.extern.slf4j.Slf4j;
+import org.springdoc.core.annotations.ParameterObject;
 import org.springframework.web.bind.annotation.*;
 
 @Slf4j
@@ -44,9 +45,10 @@ public class AuctionGoodsController {
     @PostMapping
     public Result<Long> add(@Valid @RequestBody AuctionGoodsSaveRequest request) {
         // 只记关键字段而不是整个对象：detail 可能是十几 KB 的图文，
-        // 整个打进日志会把真正有用的信息冲走
-        log.info("新增拍品 roomId={}, sellerId={}, goodsName={}",
-                request.getRoomId(), request.getSellerId(), request.getGoodsName());
+        // 整个打进日志会把真正有用的信息冲走。
+        // sellerId 不再在这里记：它已不来自请求体，由 service 从当前登录人取并在入库后记录。
+        log.info("新增拍品 roomId={}, goodsName={}",
+                request.getRoomId(), request.getGoodsName());
         return Result.success(auctionGoodsService.add(request));
     }
 
@@ -83,6 +85,22 @@ public class AuctionGoodsController {
         return Result.success();
     }
 
+    /**
+     * 开拍（r5）。动作端点用 POST、请求体为空 ——
+     * 客户端只能表达"我要开拍这个拍品"的意图，身份（卖家）、归属、状态、房间是否直播中
+     * 全部由服务端自证，body 里没有任何字段能影响这个决定（与 r2 的 /rooms/{code}/start 同款）。
+     * 路径沿用既有的 /goods/{goodsId}（与 getById/update/delete 一致）。
+     * <p>
+     * POST /goods/** 不在鉴权白名单内（白名单只放 GET），所以本端点自动要求令牌；
+     * 角色与归属授权在 service 层（requireNonAudience + 只认卖家），与既有写操作一致。
+     */
+    @PostMapping("/{goodsId}/start")
+    public Result<Void> start(@PathVariable Long goodsId) {
+        log.info("开拍 goodsId={}", goodsId);
+        auctionGoodsService.start(goodsId);
+        return Result.success();
+    }
+
     /** 拍品详情。竞拍中数据以 Redis 为权威，本接口返回的是 MySQL 快照，阶段1-3 会补实时字段 */
     @GetMapping("/{goodsId}")
     public Result<AuctionGoods> getById(@PathVariable Long goodsId) {
@@ -97,9 +115,21 @@ public class AuctionGoodsController {
      * 四个输入（roomId / status / pageNum / pageSize）已经收进一个类型了。
      * <p>
      * 【入参没有 @RequestBody，也没有 @RequestParam】
-     * 不加任何注解的 POJO 参数会被 Spring 当作 {@code @ModelAttribute}，
+     * 不加任何 <b>Spring</b> 注解的 POJO 参数会被 Spring 当作 {@code @ModelAttribute}，
      * 按名字把 URL 查询参数绑定到 setter。GET 的条件只能走 URL：
      * HTTP 语义上 GET 的 body 属无定义行为，部分代理与网关会直接丢弃它。
+     * <p>
+     * 【那 @ParameterObject 算不算打破了上面这句话】
+     * 不算。它是 springdoc 的注解，不是 Spring 的，对运行期的参数绑定
+     * <b>没有任何影响</b> —— 它只改变文档的生成方式：把 POJO 里的字段
+     * <b>展开成一个个独立的查询参数</b>（pageNum / pageSize / roomId / status），
+     * 而不是当成一个名叫 query 的对象。
+     * <p>
+     * 不加它的后果是实测过的：/v3/api-docs 里 GET /goods 只有一个
+     * {@code {name:"query", in:"query", schema:{$ref:...AuctionGoodsPageQuery}}}，
+     * 而查询串里传不了对象，Swagger UI 只给一个文本框 —— 前端无从知道该发什么。
+     * 本项目所有分页列表接口都继承 PageQuery，所以这个注解会在后续模块里反复出现，
+     * 它属于分页接口的标配而不是可选装饰。
      * <p>
      * 【@Valid 在这里拦的是 BindException】
      * 与 POST 的 @RequestBody 场景不同（那里抛 MethodArgumentNotValidException）。
@@ -113,7 +143,7 @@ public class AuctionGoodsController {
      * 现在 total 与 pages 随数据一起下发，分页控件能直接渲染。
      */
     @GetMapping
-    public Result<PageResult<AuctionGoods>> pageByRoom(@Valid AuctionGoodsPageQuery query) {
+    public Result<PageResult<AuctionGoods>> pageByRoom(@Valid @ParameterObject AuctionGoodsPageQuery query) {
         return Result.success(auctionGoodsService.pageByRoom(query));
     }
 }

@@ -69,10 +69,23 @@
       check-then-act 存在窗口，拍品可能刚查完就被别的请求开拍，
       然后这条 DELETE 把一个正在竞拍的拍品删掉了（它的出价流水随之找不到主体）。
       带条件的单语句写操作，判定与动作处于同一个行锁临界区内，天然安全。
+
+      1-1/d 把删除拆成两条，对应权限矩阵里的两种角色：
+      deleteAnyIfNotStarted  运营下架，不限归属；
+      deleteOwnIfNotStarted  商家删除，WHERE 多一个 seller_id 只认自己。
+      不用一条 SQL 靠 sellerId 是否为 null 来兼职表达"任意/自己"——
+      null 误传会让商家删到别人的拍品，失败方向必须是多拦而非漏放。
     -->
-    <delete id="deleteIfNotStarted" parameterType="java.lang.Long">
+    <delete id="deleteAnyIfNotStarted" parameterType="java.lang.Long">
         DELETE FROM auction_goods
         WHERE goods_id = #{goodsId}
+          AND status = 0
+    </delete>
+
+    <delete id="deleteOwnIfNotStarted">
+        DELETE FROM auction_goods
+        WHERE goods_id = #{goodsId}
+          AND seller_id = #{sellerId}
           AND status = 0
     </delete>
 
@@ -93,6 +106,11 @@
       乐观锁：WHERE 里带 version，SET 里 version+1。
       返回 0 表示版本冲突（有人同时改了），service 层据此提示重试，
       而不是静默覆盖别人的修改 —— 这就是"丢失更新"问题的最小可用解法。
+
+      归属守卫（1-1/d）：WHERE 里再带 seller_id，只能改自己的拍品。
+      它与 version、status 一样写进 WHERE 而非 service 先查后判，理由同上 ——
+      判定与动作同处一个行锁临界区。商家改别人的拍品会命中 0 行，
+      由 service 的点查归因翻译成 403（运营改别人同样 403，运营特权只在删除侧）。
     -->
     <update id="updateEditableBySeller" parameterType="com.chaos.livebid.auction.entity.AuctionGoods">
         UPDATE auction_goods
@@ -105,6 +123,7 @@
             duration_seconds = #{durationSeconds},
             version         = version + 1
         WHERE goods_id = #{goodsId}
+          AND seller_id = #{sellerId}
           AND version = #{version}
           AND status = 0
     </update>
@@ -194,5 +213,118 @@
         ORDER BY create_time DESC, goods_id DESC
         LIMIT #{offset}, #{pageSize}
     </select>
+
+    <!--
+      开拍（r5）：状态 0→1，一次性写全开拍时刻。
+      守卫（seller_id + status=0）写进 WHERE，判定与动作同处行锁临界区，并发双击只一个命中。
+      时间全用 NOW(3)：时钟权威只有一个，planned_end_time 由 duration_seconds 算出，
+      不在 Java 侧 now()（多实例时钟漂移会让同批数据排序错乱，理由见实体注释）。
+      current_price 重置为 start_price：开拍是计价的权威起点。
+      version 不动：开拍的并发守卫已由 status=0 承担，它不涉及"基于某版本读取后修改"的丢失更新语义。
+    -->
+    <update id="startBySeller">
+        UPDATE auction_goods
+        SET status             = 1,
+            current_price      = start_price,
+            planned_start_time = NOW(3),
+            actual_start_time  = NOW(3),
+            planned_end_time   = DATE_ADD(NOW(3), INTERVAL duration_seconds SECOND)
+        WHERE goods_id = #{goodsId}
+          AND seller_id = #{sellerId}
+          AND status = 0
+    </update>
+
+    <!-- 开拍互斥校验（r5）：该房间是否已有竞拍中的拍品，走 idx_room_status -->
+    <select id="countBiddingByRoom" parameterType="java.lang.Long" resultType="long">
+        SELECT COUNT(*)
+        FROM auction_goods
+        WHERE room_id = #{roomId}
+          AND status = 1
+    </select>
+
+    <!--
+      落锤候选（1-6）：status=1 且计划结束时刻已过。
+
+      【为什么用 DB 的 NOW(3) 而不是应用时钟】
+      planned_end_time 是开拍时由 DB 的 NOW(3) 写下的，与它比较用同一个时钟最自洽。
+      真正的"能不能冻结"由 Lua 用应用时钟判定（与出价同一时钟源），
+      两个时钟若有偏差，后果是"晚一点"而不是"漏"——扫到了但 Lua 说未到期，下一轮还扫得到。
+
+      【为什么 ORDER BY planned_end_time 而不是 planned_end_time DESC】
+      先到期的先处理：积压时让最早该落锤的先落锤，而不是每次都从最新的开始。
+      索引 idx_status_planned_end (status, planned_end_time) 已按该列有序，零 filesort。
+
+      【为什么必须带 LIMIT】
+      顺延中的拍品每轮都会命中本条件（顺延只改 Redis 的 endMillis，不回写本列），
+      没有 LIMIT 时积压会把整张表的竞拍中拍品拖进内存。
+    -->
+    <select id="selectDueForSettle" resultType="com.chaos.livebid.auction.entity.AuctionGoods">
+        SELECT
+        <include refid="baseColumns"/>
+        FROM auction_goods
+        WHERE status = 1
+          AND planned_end_time &lt;= NOW(3)
+        ORDER BY planned_end_time
+        LIMIT #{limit}
+    </select>
+
+    <!--
+      待恢复（1-6）：status=2 的拍品，冻结已完成、只差第二段把结果写完。
+      不带时间条件 —— 卡在结算中的拍品不该有时间窗口，必须被尽快推完。
+    -->
+    <select id="selectSettling" resultType="com.chaos.livebid.auction.entity.AuctionGoods">
+        SELECT
+        <include refid="baseColumns"/>
+        FROM auction_goods
+        WHERE status = 2
+        ORDER BY planned_end_time
+        LIMIT #{limit}
+    </select>
+
+    <!--
+      落锤第一段（1-6）：1 竞拍中 → 2 结算中，并回写 Lua 原子返回的结算快照。
+
+      【守卫 status=1 写进 WHERE 的理由】
+      多实例同时扫到同一件拍品时，Lua 侧只有一个能拿到快照（其余 NOT_FOUND），
+      这里再兜一层：命中 0 行说明 DB 状态已不是竞拍中，本次回写作废。
+      判定与动作同处一个行锁临界区，与本 Mapper 其余写操作同款。
+
+      actual_end_time 用 NOW(3)：落锤时刻的时钟权威仍是 DB，与开拍一致。
+      version 不动：本方法不是"基于某版本读取后修改"，并发守卫已由 status=1 承担。
+    -->
+    <update id="markSettling">
+        UPDATE auction_goods
+        SET status          = 2,
+            current_price   = #{currentPrice},
+            top_user_id     = #{topUserId},
+            top_bid_time    = #{topBidTime},
+            bid_count       = #{bidCount},
+            extend_count    = #{extendCount},
+            actual_end_time = NOW(3)
+        WHERE goods_id = #{goodsId}
+          AND status = 1
+    </update>
+
+    <!--
+      落锤第二段（1-6）：2 结算中 → 3 已成交 / 4 已流拍。
+
+      【守卫为什么是 status=2】
+      第二段只能从结算中出发。命中 0 行说明别的实例已把它推完（并发下的正常情形），
+      或第一段尚未成功 —— 两种都不该报错，由调用方记 DEBUG 跳过。
+
+      【为什么把 finalStatus 的取值范围也写进 WHERE】
+      终态写错等于把拍品推进一个不存在的状态，而这种错误在业务层很难拦（参数是个 int）。
+      写进 WHERE 后失败方向变成"命中 0 行"而不是"写脏数据"。
+
+      其余列一律不动：快照已在第一段回写完成，第二段只推进状态。
+      version 不动：并发守卫已由 status=2 承担（与 markSettling 同款）。
+    -->
+    <update id="finishSettle">
+        UPDATE auction_goods
+        SET status = #{finalStatus}
+        WHERE goods_id = #{goodsId}
+          AND status = 2
+          AND #{finalStatus} IN (3, 4)
+    </update>
 
 </mapper>

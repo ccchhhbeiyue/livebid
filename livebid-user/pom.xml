@@ -14,13 +14,114 @@
     <description>用户域：注册登录、角色、信用分</description>
 
     <!--
-      当前只有实体，所以只声明实体编译需要的两项。
-      刻意不提前引 mybatis / spring-web / common —— 依赖应当跟着代码长出来，
-      而不是"先都加上以后肯定要用"。多余依赖的代价是隐蔽的：
-      它让本模块的 classpath 看起来什么都能 import，边界约束就形同虚设。
-      阶段1-1 写注册登录时会补上 mybatis-spring-boot-starter、spring-web、livebid-common。
+      依赖跟着代码长出来：0-3 建模块时这里只有实体，所以只引了 jackson-annotations；
+      现在写注册接口，五项依赖一次性补齐，每一项对应一段真实用到的代码。
+      仍然不引 spring-boot-starter-webmvc / starter-validation 这类带运行期实现的 starter ——
+      容器与校验实现由 livebid-app 决定，本模块只要编译期能看到的 API。
     -->
     <dependencies>
+        <!-- Result / ResultCode / BusinessException：controller 与 service 的返回契约 -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-common</artifactId>
+        </dependency>
+
+        <!--
+          跨域契约：CurrentUserApi 接口与 CurrentUser DTO。
+          user 域是它的提供方（CurrentUserApiImpl 把 LoginUser 适配成 CurrentUser），
+          所以要依赖 api 才能 implements 接口。依赖方向「业务模块 → api」，不成环。
+        -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-api</artifactId>
+        </dependency>
+
+        <!-- @RestController / @PostMapping / @RequestBody -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-web</artifactId>
+        </dependency>
+
+        <!--
+          阶段1-1/c 起新增的两项，都是「只引 API 不引实现」原则的延续：
+          jakarta.servlet-api —— JwtAuthFilter 继承 OncePerRequestFilter，
+            签名里出现 HttpServletRequest/Response/FilterChain，编译期必须看见；
+            scope=provided：运行期由 livebid-app 的内嵌 Tomcat 提供，不打进本模块产物。
+          jackson-databind（tools.jackson，Jackson 3）—— 过滤器拒绝请求时要自己写
+            统一响应体（过滤器层的异常到不了 @RestControllerAdvice）。
+            ★ 注意包名：Boot 4 的 JSON 自动配置已迁到 Jackson 3（tools.jackson.*，
+            容器里的 Bean 是 JsonMapper），com.fasterxml 的 Jackson 2 只剩
+            annotations 还在用（实体上的 @JsonFormat）。阶段1-1/c 实测踩过：
+            注入 com.fasterxml 的 ObjectMapper 启动即报 NoSuchBean。
+            运行期实现同样由 app 的 starter 带入，这里只是编译期引用。
+        -->
+        <dependency>
+            <groupId>jakarta.servlet</groupId>
+            <artifactId>jakarta.servlet-api</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+
+        <!-- DTO 上的 @NotBlank / @Size / @Pattern，只引 API 不引实现 -->
+        <dependency>
+            <groupId>jakarta.validation</groupId>
+            <artifactId>jakarta.validation-api</artifactId>
+        </dependency>
+
+        <!--
+          @Mapper 与 MyBatis 的运行时绑定。本模块拥有自己的持久化实现，
+          所以由它自己声明（「谁用谁声明」），与 livebid-auction 同一条原则。
+        -->
+        <dependency>
+            <groupId>org.mybatis.spring.boot</groupId>
+            <artifactId>mybatis-spring-boot-starter</artifactId>
+        </dependency>
+
+        <!--
+          BCryptPasswordEncoder 所在的**独立构件**。
+          为什么不用 MD5/SHA-256 加盐：它们是通用哈希，设计目标就是快，
+          而密码哈希恰恰需要慢 —— GPU 上 MD5 一秒能试几百亿次，
+          一次泄露的库表几小时就能撞出大部分明文。
+          BCrypt 自带随机盐（密文里就含着），且 cost 因子把单次验证
+          故意拉到几十毫秒：登录用户无感，爆破者乘以几十亿倍。
+
+          为什么引 spring-security-crypto 而不是 spring-boot-starter-security：
+          后者会带进整条过滤器链、自动配置与安全默认策略（比如默认所有接口都要认证），
+          而本项目的鉴权是阶段1-1/c 自己写的 JWT 拦截器。引入 starter 等于
+          让两套鉴权体系互相干扰。只要一个纯算法类，就只引纯算法那个构件。
+          版本由 Boot BOM 托管（spring-security-bom），不写死。
+        -->
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-crypto</artifactId>
+        </dependency>
+
+        <!--
+          JWT 三件套（版本由父 pom 锁 0.13.0）。
+          api 用默认 compile scope：业务代码对着它编程。
+          impl / jackson 用 runtime scope：编译期不需要看见实现类，
+          impl 在运行期由 jjwt 通过 ServiceLoader 自动发现。
+          scope 收窄的意义：将来任何模块若误在编译期 new 了 impl 内部类，
+          会直接编译失败而不是悄悄耦合到实现细节。
+        -->
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-impl</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-jackson</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
         <!-- 实体上的 @JsonFormat / @JsonIgnore -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>

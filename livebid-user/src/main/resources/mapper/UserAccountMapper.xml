@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+  namespace 必须是 Mapper 接口的全限定名。写错不会编译失败，
+  只在启动时报 "Invalid bound statement (not found)"。
+-->
+<mapper namespace="com.chaos.livebid.user.mapper.UserAccountMapper">
+
+    <!--
+      列清单抽成片段。user_account 没有 TEXT 大列，但显式列名仍然必要：
+      select * 在列顺序调整时会让位置映射静默错位，
+      而显式列名 + map-underscore-to-camel-case 的组合，
+      让"SQL 里写了什么"与"实体里收到什么"永远可以逐行对照。
+    -->
+    <sql id="baseColumns">
+        user_id, username, nickname, password, avatar, phone,
+        role, credit, status, create_time, update_time
+    </sql>
+
+    <!--
+      注册插入。列清单刻意只有三列，理由见 Mapper 接口注释：
+      默认值只能有一个真相源，role/credit/status/时间全部交给 DB DEFAULT。
+
+      password 列存的是 BCrypt 密文（60 字符），不是明文 ——
+      这条 SQL 是"明文密码绝不出现在日志里"的最后一道关口：
+      MyBatis 的 SQL 日志会打印 Parameters，若这里传的是明文，
+      开发期 logging.level.com.chaos.livebid=debug 就会把用户密码写进日志文件。
+      所以哈希必须发生在 service 层、在调用本方法**之前**。
+    -->
+    <insert id="insert" parameterType="com.chaos.livebid.user.entity.UserAccount"
+            useGeneratedKeys="true" keyProperty="userId">
+        INSERT INTO user_account (username, nickname, password)
+        VALUES (#{username}, #{nickname}, #{password})
+    </insert>
+
+    <!--
+      按登录名查。uk_username 是唯一索引，这里恒定一次索引查找，
+      不需要也不应该再加 LIMIT 1（唯一键已经保证至多一行，
+      加了反而掩盖"我以为唯一其实不唯一"的设计错误）。
+
+      password 列必须查出来：登录要靠它做 BCrypt 比对。
+      它随实体一起被 @JsonIgnore 挡住，不会进响应体 ——
+      但任何把 UserAccount 直接写进日志的代码都会泄露密文，
+      所以 service 层日志只允许打 userId / username，见实现类。
+    -->
+    <select id="selectByUsername" resultType="com.chaos.livebid.user.entity.UserAccount">
+        SELECT
+        <include refid="baseColumns"/>
+        FROM user_account
+        WHERE username = #{username}
+    </select>
+
+    <!--
+      按主键批量查昵称（1-4 排行榜经 UserQueryApi 调用）。
+
+      刻意只查 user_id 与 nickname 两列、不 include baseColumns：
+      baseColumns 含 password，而这个结果会顺着跨域契约流进 auction 域。
+      "少查一列"是成本最低的泄露面收敛。
+
+      IN 走主键索引，恒定一次往返。空集合由 Java 层短路，
+      不会走到这里拼出语法错误的 IN ()。
+    -->
+    <select id="selectNicknamesByIds" resultType="com.chaos.livebid.user.entity.UserAccount">
+        SELECT user_id, nickname
+        FROM user_account
+        WHERE user_id IN
+        <foreach collection="userIds" item="userId" open="(" separator="," close=")">
+            #{userId}
+        </foreach>
+    </select>
+
+</mapper>

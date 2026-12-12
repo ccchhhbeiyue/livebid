@@ -1,0 +1,244 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ============================================================================
+  livebid 日志配置（阶段0-6/1）
+  ============================================================================
+
+  【为什么文件名必须是 logback-spring.xml，不能是 logback.xml】
+  Logback 自身的初始化发生在 Spring 容器之前。若文件叫 logback.xml，
+  Logback 会在启动最早期自己找到并加载它 —— 那时 Spring 的 Environment
+  还没准备好，于是本文件里的 <springProperty>、<springProfile> 这两个
+  Spring Boot 扩展标签全部无法解析。
+
+  失败方式又是静默的：配置不报错，只是对应的块永远不生效。
+  比如用 <springProfile name="prod"> 包住「生产环境关闭控制台输出」，
+  结果生产环境照样往 stdout 打日志，而日志里看不到任何异常。
+
+  改名为 logback-spring.xml 后，Spring Boot 会接管加载时机
+  （用 SpringBootJoranConfigurator 在 Environment 就绪之后再解析），
+  扩展标签才可用。这是官方文档明确要求的命名，不是风格偏好。
+
+  【本文件刻意不做的三件事】
+  1. 不写任何 <logger name="..." level="...">。
+     Spring Boot 会在 logback 初始化之后应用 yml 里的 logging.level.*
+     并覆盖此处设置。两处都写的结果是 XML 静默失效 ——
+     所以级别只有一个真相源：application.yml。
+     （下方 include 进来的 defaults.xml 确实带了 8 条 logger，但它们针对的是
+      Catalina / Hibernate Validator 这类框架包，yml 里没有对应条目，
+      不构成争抢 —— 与「业务包级别一律交给 yml」这条原则不矛盾。）
+  2. 不用 AsyncAppender。
+     异步写盘能避免业务线程被磁盘 IO 阻塞，代价是进程崩溃时可能丢掉
+     最后几条日志（恰恰是最关键的那几条），且需要额外调队列大小与丢弃策略。
+     当前日志量极小（一次完整冒烟测试约 130 行），没有数据支撑这个决策。
+     留到阶段2 压测出现真实写盘瓶颈时再加。
+  3. 不自己发明日志格式。
+     原本这里写的是「不预留 traceId 占位，等阶段5 再加」—— 读了 Boot 的
+     defaults.xml 原文之后发现这个判断是错的：FILE_LOG_PATTERN 里已经有
+     ${LOG_CORRELATION_PATTERN} 这个占位，阶段5 接 SkyWalking 时设一个属性
+     即可，格式根本不用动。详见下方 include 处的说明。
+-->
+<configuration>
+
+    <!--
+      【路径的单一真相源仍在 application.yml】
+      logging.file.name 由 Boot 读入，这里用 <springProperty> 取过来，
+      而不是在 XML 里硬编码一份。
+
+      注意一个反直觉的点：一旦提供了自定义 logback 配置，Boot 的
+      logging.file.* / logging.pattern.* 就**不再自动生效**了，
+      它们只是被设成系统属性（LOG_FILE、FILE_LOG_PATTERN 等）等 XML 主动引用。
+      所以「改了 yml 里的路径但没反应」这个经典困惑，根因就在这里。
+
+      defaultValue 是必要兜底：单元测试等场景下 Environment 里没有这个键时，
+      Logback 对未解析变量的默认行为是把变量名当字面量，
+      于是会真的创建一个名为 LOG_FILE_IS_UNDEFINED 的文件 —— 很隐蔽。
+    -->
+    <springProperty scope="context" name="LOG_FILE"
+                    source="logging.file.name" defaultValue="logs/livebid.log"/>
+
+    <!--
+      ERROR 独立文件的路径。source 指向一个当前 yml 里并不存在的键，
+      因此实际总是走 defaultValue —— 这是刻意的：
+      将来要改路径，在 yml 里加 livebid.log.error-file 即可，不必动 XML。
+
+      为什么不从 LOG_FILE 派生（比如把 .log 换成 -error.log）：
+      Logback 的变量替换没有任何字符串处理函数，做不到。
+      这里的耦合只会影响文件落在哪个目录，不会造成数据丢失或误判，可以接受。
+    -->
+    <springProperty scope="context" name="ERROR_LOG_FILE"
+                    source="livebid.log.error-file" defaultValue="logs/livebid-error.log"/>
+
+    <!--
+      ========================================================================
+      必须 include Boot 的 defaults.xml —— 这一步差点被漏掉
+      ========================================================================
+      自定义 logback-spring.xml 会**完全接管**日志配置，Boot 的默认值一个都不剩。
+      而 defaults.xml 里藏着两样「自己造格式」很容易丢掉的东西：
+
+      1. 一批 conversionRule：%wEx（异常转换器，会过滤掉堆栈里的反射噪音帧）、
+         %esb（值为空时连方括号一起省略，所以没有应用名时不会输出一个空的 []）、
+         %clr（颜色）、%correlationId。
+         少了 %wEx，PatternLayout 会退回 Logback 隐式补的 %ex ——
+         堆栈不会丢，但会多出一大片 sun.reflect / java.lang.reflect 的框架帧，
+         真正有用的那几行被淹没。
+
+      2. 八条框架噪音压制（Catalina 的 DigesterFactory、LifecycleBase、
+         Http11NioProtocol，Hibernate Validator 的 Version 等）。少了它们，
+         每次启动都会多出一堆与本项目无关的 WARN/ERROR。
+
+      以上是直接读 spring-boot-4.0.6.jar 内的 defaults.xml 原文确认的，不是照
+      博客猜的 —— Boot 4 把自动配置拆成了独立模块（Flyway 那次已经领教过），
+      资源路径完全可能跟着搬家，所以每次升级大版本都要重新确认这个路径。
+
+      ========================================================================
+      include 之后直接复用 ${FILE_LOG_PATTERN}，不自己发明格式
+      ========================================================================
+      它展开后是这样（PID 与 [应用名] 之间还有 Boot 固定的三横线分隔符。
+      之所以只能写成「三横线」四个字，是因为 XML 注释内部禁止出现连续两个
+      连字符：它是注释结束标记的组成部分，解析器无法区分二者。
+      本文件第一版就因为这个直接启动失败，报 SAXParseException）：
+        %d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %5p ${PID} 三横线 [应用名][线程] [关联ID]%-40.40logger{39} : %m%n%wEx
+
+      该考虑的它都考虑到了，逐条对照本项目后续阶段的需求：
+        · 时间戳带时区偏移（XXX）—— 阶段3 做「时钟对齐」时这是硬需求，
+          没有偏移量就无法判断两条日志的真实先后
+        · PID —— 同机跑多实例时区分来源，也能看出「这是重启前还是重启后的日志」
+        · APPLICATION_NAME —— 阶段4 拆成 5 个服务、日志汇到一处之后，
+          没有它就分不清是哪个服务打的。由 Boot 从 spring.application.name 自动填入
+        · %-40.40logger{39} —— 固定列宽（不足补空格、超出截断），肉眼扫日志时是对齐的
+        · LOG_CORRELATION_PATTERN —— 关联 ID 的占位已经预留好了，
+          阶段5 接链路追踪时设属性即可，不必改格式
+        · 末尾是 %wEx 而不是 %n，异常堆栈走 Boot 的降噪转换器
+
+      【为什么控制台也用 FILE_LOG_PATTERN，而不用 CONSOLE_LOG_PATTERN】
+      后者把每个字段都包在 %clr(...) 里，会输出 ANSI 转义序列。两个问题：
+      Windows PowerShell 5.1 对 ANSI 的支持不稳；而且转义码一旦写进文件，
+      grep ERROR 就匹配不到、日志采集器也会解析失败。
+      本项目主要看文件，控制台只是开发时的顺手输出，不值得为它引入这个风险。
+    -->
+    <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>${FILE_LOG_PATTERN}</pattern>
+            <!--
+              显式 UTF-8，而不用 defaults.xml 提供的 ${FILE_LOG_CHARSET}。
+              后者展开为 ${file.encoding:-UTF-8}，也就是跟随 JVM 的 file.encoding。
+              JDK 18 起（JEP 400）该属性默认已是 UTF-8，但它能被 -Dfile.encoding=GBK
+              之类的启动参数改掉 —— 日志编码不该取决于一个可被外部覆盖的 JVM 属性。
+
+              Logback 自身在不写 charset 时取平台编码，Windows 上是 GBK，
+              中文写进日志文件会乱码（本周已为 PowerShell 的同类问题反复付过学费）。
+              另注意 charset 必须写在 encoder 里，写在 appender 上不生效。
+            -->
+            <charset>UTF-8</charset>
+        </encoder>
+    </appender>
+
+    <!--
+      主日志文件。SizeAndTimeBasedRollingPolicy 同时按天和按大小切分：
+      只按天切，某天日志暴涨会写出一个几 GB 的单文件，打开都困难；
+      只按大小切，归档文件名里没有日期，无法按时间定位。
+
+      %i 是同一天的分片序号，SizeAndTimeBased 强制要求它出现在 fileNamePattern 里。
+      .gz 后缀让 Logback 自动压缩归档 —— 文本日志的压缩比通常在 10:1 以上。
+    -->
+    <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${LOG_FILE}</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${LOG_FILE}.%d{yyyy-MM-dd}.%i.gz</fileNamePattern>
+            <!--
+              三个上限各自的理由：
+              maxFileSize 50MB —— 比 Boot 默认的 10MB 大，减少分片数量。
+                50MB 足够容纳一整天的开发日志，又不至于大到打不开。
+              maxHistory 30 —— 单位是「天」，由 fileNamePattern 里 %d 的精度决定
+                （写成 %d{yyyy-MM} 单位就变成月）。30 天足够回溯
+                「上个月那次改动之后开始出的问题」，再久的日志实际从来不会被翻。
+              totalSizeCap 2GB —— 兜底。maxHistory 只按天数清理，
+                若某天日志异常暴涨（死循环打日志是真实事故模式），30 天也能吃满磁盘。
+                Boot 默认这个值是 0（不限制），是个容易被忽略的风险点。
+
+              注意清理发生在**滚动时**，不是定时任务 ——
+              应用长期不重启且日志量不足以触发滚动，过期归档就不会被删。
+            -->
+            <maxFileSize>50MB</maxFileSize>
+            <maxHistory>30</maxHistory>
+            <totalSizeCap>2GB</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <pattern>${FILE_LOG_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+    </appender>
+
+    <!--
+      ERROR 独立文件：出故障时不必在几百 MB 的 INFO/WARN 里捞。
+
+      【为什么用 LevelFilter 而不是 ThresholdFilter】
+      ThresholdFilter 的语义是「该级别及以上都放行」。Logback 的级别序里
+      ERROR 之上只有 OFF，所以此处两者行为恰好相同。
+      但意图不同：我要的是「只要 ERROR」，LevelFilter 精确表达了这一点。
+      将来若想给 WARN 也单独收一份，LevelFilter 改个 level 值即可，
+      ThresholdFilter 则会错误地把 ERROR 一起收进来。
+
+      【onMatch / onMismatch 必须成对写全】
+      onMismatch 的默认值是 NEUTRAL，意思是「我不表态，交给后续 filter 决定」，
+      没有后续 filter 时就等于放行 —— 结果是所有级别都进了这个文件。
+      又是一处静默失效，所以显式写 DENY。
+    -->
+    <appender name="ERROR_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${ERROR_LOG_FILE}</file>
+        <filter class="ch.qos.logback.classic.filter.LevelFilter">
+            <level>ERROR</level>
+            <onMatch>ACCEPT</onMatch>
+            <onMismatch>DENY</onMismatch>
+        </filter>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${ERROR_LOG_FILE}.%d{yyyy-MM-dd}.%i.gz</fileNamePattern>
+            <!--
+              与主日志刻意不同：ERROR 量少但价值高，所以保留更久（90 天）、
+              单片更小（10MB —— 正常情况下永远用不到第二个分片）。
+            -->
+            <maxFileSize>10MB</maxFileSize>
+            <maxHistory>90</maxHistory>
+            <totalSizeCap>500MB</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <pattern>${FILE_LOG_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+    </appender>
+
+    <!--
+      【为什么 root level 写 INFO 而不是 DEBUG】
+      Logback 自身的默认 root 级别是 DEBUG，不写就会把 Spring 框架内部的
+      DEBUG 日志全放出来（启动时几千行）。这里写 INFO 只是兜底 ——
+      真正的级别由 application.yml 的 logging.level.root 决定，
+      Boot 会在本文件加载之后覆盖它。两处不一致时以 yml 为准。
+
+      【prod 关掉控制台输出】
+      容器环境下 stdout 会被采集器（Loki / Filebeat 等）收走，
+      同时写文件又写 stdout 等于同一份日志存两遍、付两遍存储费。
+      本项目阶段5 才上 Docker Compose，现在先把开关做好。
+
+      【<springProfile name="!prod"> 的取值来源】
+      读的是 SPRING_PROFILES_ACTIVE 环境变量或 - -spring.profiles.active 参数。
+      application.yml 里刻意没写 spring.profiles.active（见该文件顶部注释），
+      所以本机开发时 profile 为空，"!prod" 成立，控制台输出开着。
+    -->
+    <springProfile name="!prod">
+        <root level="INFO">
+            <appender-ref ref="CONSOLE"/>
+            <appender-ref ref="FILE"/>
+            <appender-ref ref="ERROR_FILE"/>
+        </root>
+    </springProfile>
+
+    <springProfile name="prod">
+        <root level="INFO">
+            <appender-ref ref="FILE"/>
+            <appender-ref ref="ERROR_FILE"/>
+        </root>
+    </springProfile>
+
+</configuration>

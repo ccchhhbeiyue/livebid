@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!-- namespace 必须是 Mapper 接口全限定名，写错启动报 Invalid bound statement -->
+<mapper namespace="com.chaos.livebid.room.mapper.LiveRoomMapper">
+
+    <!--
+      列清单显式手写，不用 select *（理由见 AuctionGoodsMapper.xml 同款注释）。
+      live_room 没有 TEXT/BLOB 大列，详情与将来的列表可共用这一份 ——
+      auction 拆两套清单是因为 detail 大列，这里没有那个矛盾就不做无意义的拆分。
+    -->
+    <sql id="baseColumns">
+        room_id, room_code, anchor_id, room_title, cover_img, stream_url,
+        status, online_count, total_view_count, current_goods_id,
+        start_time, end_time, create_time, update_time
+    </sql>
+
+    <!--
+      新增直播间。
+      只插客户端意愿 + 服务端身份这 5 列，其余全部交给数据库默认值：
+        status=0（未开播）、online_count=0、total_view_count=0、
+        current_goods_id=NULL、start_time/end_time=NULL、create/update_time=NOW(3)。
+      「默认值只有一个权威来源」——建表语句。若在这里再写一遍 status=0，
+      将来改默认值就要同时改两处，漏一处就静默分叉。
+
+      useGeneratedKeys 回填 roomId：service 日志要记内部 ID，
+      但接口返回的是 roomCode（内部主键永不出现在对外契约里）。
+    -->
+    <insert id="insert" parameterType="com.chaos.livebid.room.entity.LiveRoom"
+            useGeneratedKeys="true" keyProperty="roomId">
+        INSERT INTO live_room (room_code, anchor_id, room_title, cover_img, stream_url)
+        VALUES (#{roomCode}, #{anchorId}, #{roomTitle}, #{coverImg}, #{streamUrl})
+    </insert>
+
+    <!-- 对外房间号点查，走 uk_room_code 唯一索引 -->
+    <select id="selectByRoomCode" parameterType="java.lang.String"
+            resultType="com.chaos.livebid.room.entity.LiveRoom">
+        SELECT
+        <include refid="baseColumns"/>
+        FROM live_room
+        WHERE room_code = #{roomCode}
+    </select>
+
+    <!--
+      状态机三剑客（r2）：归属与状态守卫全部写在 WHERE 里，
+      判定与动作同处一个行锁临界区（理由见接口 javadoc）。
+
+      时间用 DB 的 NOW(3) 而非 Java 侧传入：时钟权威只有一个。
+      将来多实例部署时，各应用实例的时钟漂移不会让“开播时间”互相矛盾 ——
+      create_time/update_time 交给 DB 默认值是同一个理由，这里保持一致。
+
+      单向流转：0→1→2，没有任何语句能把状态改回去。
+      “已结束重开”被结构性地禁止（WHERE status=0/1 都不命中 status=2 的行），
+      重开的正确姿势是新建一个房间 —— 历史在线数/观看数才不会串场。
+    -->
+    <update id="startByAnchor">
+        UPDATE live_room
+        SET status     = 1,
+            start_time = NOW(3)
+        WHERE room_code = #{roomCode}
+          AND anchor_id = #{anchorId}
+          AND status = 0
+    </update>
+
+    <update id="stopByAnchor">
+        UPDATE live_room
+        SET status   = 2,
+            end_time = NOW(3)
+        WHERE room_code = #{roomCode}
+          AND anchor_id = #{anchorId}
+          AND status = 1
+    </update>
+
+    <!-- 运营强制下播：不带 anchor_id 条件。谁能调到这条语句由 service 的角色闸门把关 -->
+    <update id="stopAny">
+        UPDATE live_room
+        SET status   = 2,
+            end_time = NOW(3)
+        WHERE room_code = #{roomCode}
+          AND status = 1
+    </update>
+
+    <!--
+      广场分页的公共条件片段，countByQuery 与 selectPage 共用（理由见接口 javadoc）。
+      用 <where>：status 不传时整个 WHERE 关键字被去掉，查全部。
+    -->
+    <sql id="pageWhere">
+        <where>
+            <if test="status != null">
+                status = #{status}
+            </if>
+        </where>
+    </sql>
+
+    <!-- 总数统计。不 SELECT 业务列，让 MySQL 有机会只扫二级索引不回表 -->
+    <select id="countByQuery" parameterType="com.chaos.livebid.room.dto.RoomPageQuery"
+            resultType="long">
+        SELECT COUNT(*)
+        FROM live_room
+        <include refid="pageWhere"/>
+    </select>
+
+    <!--
+      取一页数据。
+
+      【ORDER BY online_count DESC, room_id ASC 是贴着索引写的】
+      V1 预留的 idx_status_online 是 (status, online_count DESC)；
+      InnoDB 二级索引叶子隐含主键 room_id 升序尾巴。
+      于是当 status 等值过滤时，本排序与索引物理顺序完全一致，零 filesort；
+      room_id 同时充当 tie-break —— 同在线人数的行全序确定，
+      翻页不重不漏（与 goods 分页用 goods_id 收束是同一个思想）。
+
+      不传 status 时会 filesort：生产广场入口永远带 status=1，
+      不带 status 的全量查询只出现在管理后台，量小可接受。
+
+      LIMIT 两个值都被 PageQuery 校验兜住：pageSize ∈ [1,100]、pageNum ∈ [1,100000]，
+      offset 在 Java 侧算好，SQL 可整段复制去 EXPLAIN。
+    -->
+    <select id="selectPage" parameterType="com.chaos.livebid.room.dto.RoomPageQuery"
+            resultType="com.chaos.livebid.room.entity.LiveRoom">
+        SELECT
+        <include refid="baseColumns"/>
+        FROM live_room
+        <include refid="pageWhere"/>
+        ORDER BY online_count DESC, room_id ASC
+        LIMIT #{offset}, #{pageSize}
+    </select>
+
+    <!-- 跨域存在性校验：主键点查计数，只扫聚簇索引一条目，不拖整行 -->
+    <select id="countById" parameterType="java.lang.Long" resultType="long">
+        SELECT COUNT(*)
+        FROM live_room
+        WHERE room_id = #{roomId}
+    </select>
+
+    <!-- 跨域"是否直播中"校验：存在且 status=1，仍走主键点查 -->
+    <select id="countLivingById" parameterType="java.lang.Long" resultType="long">
+        SELECT COUNT(*)
+        FROM live_room
+        WHERE room_id = #{roomId}
+          AND status = 1
+    </select>
+
+    <!--
+      回写当前竞拍拍品（r5 开拍）。带 status=1 守卫做并发兜底：
+      调用方先查后写有窗口，房间若在校验后被下播，这条命中 0 行拒绝脏写，
+      返回的 0 让 auction 回滚整个开拍事务。幂等：重复回写同一 goodsId 结果一致。
+    -->
+    <update id="updateCurrentGoods">
+        UPDATE live_room
+        SET current_goods_id = #{goodsId}
+        WHERE room_id = #{roomId}
+          AND status = 1
+    </update>
+
+    <!--
+      落锤后清空当前拍品（1-6）。守卫是 current_goods_id = #{goodsId}：
+      第二段可能因重试而延迟执行，那时主播可能已经开了下一件拍品，
+      无条件置空会把正在拍的新拍品清掉 —— 房间首屏随之显示成"没有拍品在拍"。
+      命中 0 行属正常（已换新拍品 / 房间不存在），调用方不得据此回滚成交。
+      不带 status=1 守卫：下播不会清这一列，落锤顺手清掉更干净。
+    -->
+    <update id="clearCurrentGoods">
+        UPDATE live_room
+        SET current_goods_id = NULL
+        WHERE room_id = #{roomId}
+          AND current_goods_id = #{goodsId}
+    </update>
+
+</mapper>
