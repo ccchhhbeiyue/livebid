@@ -2,10 +2,11 @@ package com.chaos.livebid.auction.service.impl;
 
 import com.chaos.livebid.api.CurrentUser;
 import com.chaos.livebid.api.CurrentUserApi;
+import com.chaos.livebid.api.PlatformSyncApi;
 import com.chaos.livebid.api.RoomCommandApi;
 import com.chaos.livebid.api.RoomQueryApi;
 import com.chaos.livebid.auction.api.AuctionResultCode;
-import com.chaos.livebid.auction.config.BidAntiSnipeProperties;
+import com.chaos.livebid.auction.config .AuctionRuleProperties;
 import com.chaos.livebid.auction.dto.AuctionGoodsPageQuery;
 import com.chaos.livebid.auction.dto.AuctionGoodsSaveRequest;
 import com.chaos.livebid.auction.entity.AuctionGoods;
@@ -22,7 +23,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-import java.time.ZoneId;
+import java.time.Clock;
 
 /**
  * 拍品服务实现。
@@ -65,20 +66,26 @@ public class AuctionGoodsServiceImpl implements AuctionGoodsService {
     private final RoomQueryApi roomQueryApi;
     private final RoomCommandApi roomCommandApi;
     private final BidHotStateStore bidHotStateStore;
-    private final BidAntiSnipeProperties antiSnipeProperties;
+    private final AuctionRuleProperties ruleProperties;
+    private final Clock clock;
+    private final PlatformSyncApi platformSyncApi;
 
     public AuctionGoodsServiceImpl(AuctionGoodsMapper auctionGoodsMapper,
                                    CurrentUserApi currentUserApi,
                                    RoomQueryApi roomQueryApi,
                                    RoomCommandApi roomCommandApi,
                                    BidHotStateStore bidHotStateStore,
-                                   BidAntiSnipeProperties antiSnipeProperties) {
+                                   AuctionRuleProperties ruleProperties,
+                                   Clock clock,
+                                   PlatformSyncApi platformSyncApi) {
         this.auctionGoodsMapper = auctionGoodsMapper;
         this.currentUserApi = currentUserApi;
         this.roomQueryApi = roomQueryApi;
         this.roomCommandApi = roomCommandApi;
         this.bidHotStateStore = bidHotStateStore;
-        this.antiSnipeProperties = antiSnipeProperties;
+        this.ruleProperties = ruleProperties;
+        this.clock = clock;
+        this.platformSyncApi = platformSyncApi;
     }
 
     @Override
@@ -232,8 +239,10 @@ public class AuctionGoodsServiceImpl implements AuctionGoodsService {
             throw new BusinessException(AuctionResultCode.GOODS_ROOM_BUSY);
         }
 
-        // 4. 带守卫写：并发双击只一个命中。rows=0 只可能是先查后写窗口内被抢先开拍
-        int rows = auctionGoodsMapper.startBySeller(goodsId, user.userId());
+        // 4. 带守卫写：并发双击只一个命中。rows=0 只可能是先查后写窗口内被抢先开拍。
+        //    首手窗口（默认 30s）随 UPDATE 写进 planned_end_time：开拍后这么久无人出价即到期流拍。
+        int rows = auctionGoodsMapper.startBySeller(goodsId, user.userId(),
+                ruleProperties.firstBidWindowSeconds());
         if (rows == 0) {
             throw new BusinessException(AuctionResultCode.GOODS_ALREADY_STARTED);
         }
@@ -245,20 +254,19 @@ public class AuctionGoodsServiceImpl implements AuctionGoodsService {
             throw new BusinessException(AuctionResultCode.GOODS_ROOM_NOT_LIVING);
         }
 
-        // 6. 播种 Redis 竞拍热态（b2）。endMillis 用 DB 算出的 planned_end_time ——
-        //    时钟权威只有 DB，不在 Java 侧 now()+duration（多实例时钟漂移会让出价窗口
+        // 6. 播种 Redis 竞拍热态（2-1 新规则）。endMillis 用 DB 算出的 planned_end_time（= 开拍时刻 +
+        //    首手窗口）—— 时钟权威只有 DB，不在 Java 侧 now()+窗口（多实例时钟漂移会让出价窗口
         //    判定与落锤判定对不上）。startBySeller 用 NOW(3) 写的时间 Java 侧拿不到，故重查一次。
-        //    （LocalDateTime 转 epoch 需定时区：假设应用与 DB 同时区（Asia/Shanghai），生产需统一。）
+        //    （LocalDateTime 转 epoch 的时区取自统一 Clock（3-1，Asia/Shanghai），与 DB serverTimezone 一致。）
         AuctionGoods started = auctionGoodsMapper.selectById(goodsId);
         long startPriceFen = MoneyUtils.toFen(started.getStartPrice());
         long stepPriceFen = MoneyUtils.toFen(started.getStepPrice());
         long endMillis = started.getPlannedEndTime()
-                .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
-        // 防绝杀参数随热态一起播种（b6）：Lua 只能读 Redis、读不到应用配置，
-        // 且顺延规则属于平台规则、绝不能由调用方传入。maxEndMillis 是绝对封顶时刻，
-        // 所以在这里就把它算好（原始结束时刻 + 最大顺延），Lua 只需比较、不必再算。
-        long protectMillis = antiSnipeProperties.protectMillis();
-        long maxEndMillis = endMillis + antiSnipeProperties.maxExtendMillis();
+                .atZone(clock.getZone()).toInstant().toEpochMilli();
+        // 静默/确认两段规则时长随热态一起播种：Lua 只能读 Redis、读不到应用配置，
+        // 且它们属于平台规则、绝不能由调用方传入（能传就能无限续命）。
+        long quietMillis = ruleProperties.quietMillis();
+        long confirmMillis = ruleProperties.confirmMillis();
 
         // 事务提交后再播种：回滚就不播，避免留下一件"竞拍中热态"却对应一个没开拍的拍品。
         // afterCommit 里 seed 自身吞异常（见 BidHotStateStore），不会因 Redis 抖动影响开拍响应。
@@ -266,11 +274,13 @@ public class AuctionGoodsServiceImpl implements AuctionGoodsService {
             @Override
             public void afterCommit() {
                 bidHotStateStore.seed(goodsId, startPriceFen, stepPriceFen, endMillis,
-                        protectMillis, maxEndMillis);
+                        quietMillis, confirmMillis);
+                // 3-3 平台联动同在提交后触发：实现异步执行并吞异常，不影响开拍响应（契约见 PlatformSyncApi）
+                platformSyncApi.onGoodsAuctionStarted(roomId, goodsId);
             }
         });
 
-        log.info("拍品开拍 goodsId={}, roomId={}, sellerId={}, 竞拍截止epochMillis={}",
+        log.info("拍品开拍 goodsId={}, roomId={}, sellerId={}, 首手窗口截止epochMillis={}",
                 goodsId, roomId, user.userId(), endMillis);
     }
 

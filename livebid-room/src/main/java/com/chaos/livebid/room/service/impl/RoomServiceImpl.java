@@ -2,10 +2,12 @@ package com.chaos.livebid.room.service.impl;
 
 import com.chaos.livebid.api.CurrentUser;
 import com.chaos.livebid.api.CurrentUserApi;
+import com.chaos.livebid.api.PlatformSyncApi;
 import com.chaos.livebid.common.api.CommonResultCode;
 import com.chaos.livebid.common.api.PageResult;
 import com.chaos.livebid.common.exception.BusinessException;
 import com.chaos.livebid.room.api.RoomResultCode;
+import com.chaos.livebid.room.config.LiveStreamProperties;
 import com.chaos.livebid.room.dto.RoomCreateRequest;
 import com.chaos.livebid.room.dto.RoomPageQuery;
 import com.chaos.livebid.room.entity.LiveRoom;
@@ -68,11 +70,17 @@ public class RoomServiceImpl implements RoomService {
 
     private final LiveRoomMapper liveRoomMapper;
     private final CurrentUserApi currentUserApi;
+    private final LiveStreamProperties liveStreamProperties;
+    private final PlatformSyncApi platformSyncApi;
 
     /** 构造器注入 + final，理由同 AuctionGoodsServiceImpl */
-    public RoomServiceImpl(LiveRoomMapper liveRoomMapper, CurrentUserApi currentUserApi) {
+    public RoomServiceImpl(LiveRoomMapper liveRoomMapper, CurrentUserApi currentUserApi,
+                           LiveStreamProperties liveStreamProperties,
+                           PlatformSyncApi platformSyncApi) {
         this.liveRoomMapper = liveRoomMapper;
         this.currentUserApi = currentUserApi;
+        this.liveStreamProperties = liveStreamProperties;
+        this.platformSyncApi = platformSyncApi;
     }
 
     @Override
@@ -121,11 +129,17 @@ public class RoomServiceImpl implements RoomService {
         // 归属与状态守卫都在 WHERE 里：并发双击“开播”只有一个请求命中，
         // 另一个 rows=0 走归因 —— 先写后查，无竞态（与 goods 的 update/delete 同款）。
         // 开播不设运营例外：不存在 startAny，运营也只能开自己名下的房间。
-        int rows = liveRoomMapper.startByAnchor(roomCode, user.userId());
+        // 流地址由平台统一分配：{webrtcBaseUrl}/{roomCode}，随开播一起写入（下播清空）。
+        // 前端拿到房间详情的 streamUrl 后拼 /whip（推流）或 /whep（拉流）。
+        // 推流成功与否由前端把握（先 WHIP 成功再调本接口），后端只管分配路径与状态。
+        String streamUrl = liveStreamProperties.streamUrlFor(roomCode);
+        int rows = liveRoomMapper.startByAnchor(roomCode, user.userId(), streamUrl);
         if (rows == 0) {
             throw diagnoseStartFailure(roomCode, user);
         }
-        log.info("开播 roomCode={}, anchorId={}", roomCode, user.userId());
+        log.info("开播 roomCode={}, anchorId={}, streamUrl={}", roomCode, user.userId(), streamUrl);
+        // 3-3 平台联动：异步执行、实现自身重试并吞异常，不阻塞也不影响开播响应（契约见 PlatformSyncApi）
+        platformSyncApi.onRoomLiveStarted(roomCode);
     }
 
     @Override
@@ -143,6 +157,8 @@ public class RoomServiceImpl implements RoomService {
         }
         log.info("下播 roomCode={}, 操作人 userId={}, 是否运营强制={}",
                 roomCode, user.userId(), user.isOperator());
+        // 3-3 平台联动：同开播，异步不阻塞（运营强制下播也走这里）
+        platformSyncApi.onRoomLiveStopped(roomCode);
     }
 
     /**

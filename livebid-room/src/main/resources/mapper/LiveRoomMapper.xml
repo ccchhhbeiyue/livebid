@@ -53,11 +53,16 @@
       单向流转：0→1→2，没有任何语句能把状态改回去。
       “已结束重开”被结构性地禁止（WHERE status=0/1 都不命中 status=2 的行），
       重开的正确姿势是新建一个房间 —— 历史在线数/观看数才不会串场。
+
+      2-3 起 stream_url 由平台统一分配：开播写入 {webrtcBaseUrl}/{roomCode}（自建 MediaMTX 流路径），
+      下播清空（流随推流端断开而消失，留着死地址只会误导前端/排查）。
+      开播语句会覆盖建库时可能存在的旧值：stream_url 的权威只属于开播动作。
     -->
     <update id="startByAnchor">
         UPDATE live_room
         SET status     = 1,
-            start_time = NOW(3)
+            start_time = NOW(3),
+            stream_url = #{streamUrl}
         WHERE room_code = #{roomCode}
           AND anchor_id = #{anchorId}
           AND status = 0
@@ -65,8 +70,9 @@
 
     <update id="stopByAnchor">
         UPDATE live_room
-        SET status   = 2,
-            end_time = NOW(3)
+        SET status     = 2,
+            end_time   = NOW(3),
+            stream_url = NULL
         WHERE room_code = #{roomCode}
           AND anchor_id = #{anchorId}
           AND status = 1
@@ -75,8 +81,9 @@
     <!-- 运营强制下播：不带 anchor_id 条件。谁能调到这条语句由 service 的角色闸门把关 -->
     <update id="stopAny">
         UPDATE live_room
-        SET status   = 2,
-            end_time = NOW(3)
+        SET status     = 2,
+            end_time   = NOW(3),
+            stream_url = NULL
         WHERE room_code = #{roomCode}
           AND status = 1
     </update>
@@ -166,6 +173,23 @@
         SET current_goods_id = NULL
         WHERE room_id = #{roomId}
           AND current_goods_id = #{goodsId}
+    </update>
+
+    <!-- 3-3 平台同步：按内部主键反查对外房间号，主键点查命中 0 或 1 行 -->
+    <select id="selectRoomCodeById" parameterType="java.lang.Long" resultType="java.lang.String">
+        SELECT room_code
+        FROM live_room
+        WHERE room_id = #{roomId}
+    </select>
+
+    <!--
+      3-3 平台进房事件累加累计观看人次。
+      用自增表达式而非应用侧读改写：并发回调同时 +1 不会丢计数（理由见接口 javadoc）。
+    -->
+    <update id="incrementTotalViewCountByRoomCode">
+        UPDATE live_room
+        SET total_view_count = total_view_count + 1
+        WHERE room_code = #{roomCode}
     </update>
 
 </mapper>

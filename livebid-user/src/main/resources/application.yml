@@ -1,0 +1,26 @@
+# 用户服务（端口 8081）—— 注册登录、角色、信用分；唯一持有 Flyway 迁移
+server:
+  port: 8081
+
+spring:
+  application:
+    name: livebid-user
+  config:
+    # 公共配置（datasource/redis/mybatis/nacos/logging/jwt/actuator/springdoc 等）来自 web-support 资源
+    import: classpath:livebid-shared.yml
+  # 【唯一持有 Flyway】迁移脚本位于 livebid-migration 资源 jar 的 classpath:db/migration 下，
+  # 其余 DB 服务（room/auction/order）只引 mybatis + mysql 驱动，不引 Flyway。
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-enabled: false
+    validate-on-migrate: true
+    clean-disabled: true
+    table: flyway_schema_history
+
+# 阶段4：user 的文档端点挂在 /users/** 前缀下（网关 livebid-user 路由直达，
+# 白名单 GET /users/v3/api-docs）。共享配置 livebid-shared.yml 里默认 path 是
+# /v3/api-docs（那条路径在网关被路由给了 auction），这里覆盖之。
+springdoc:
+  api-docs:
+    path: /users/v3/api-docs

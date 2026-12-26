@@ -17,6 +17,23 @@
       当前只有实体，依赖跟着代码长，不提前堆。
       阶段1-7 写成交与关单时会补 mybatis、spring-web、livebid-common，
       以及需要读拍品/出价流水时补 livebid-api（不是 livebid-auction）。
+
+      1-7/a 已按此原则兑现了一部分：雪花生成器需要 @ConfigurationProperties /
+      @Configuration（在 spring-boot artefact 里，版本由 Boot BOM 托管）；
+      单元测试只需 JUnit API，不引 spring-boot-starter-test ——
+      它会把 Mockito/AssertJ/整个测试上下文都拖进来，而本切片测的是纯算法类。
+      mybatis / spring-web / livebid-common 等到 b/c 切片出现真实调用方时再补。
+
+      1-7/b 兑现了下一部分：建单需要 Mapper（mybatis-spring-boot-starter，与 room/auction
+      同款声明，传递引入 spring-context / spring-jdbc）与跨域契约 OrderCommandApi
+      （livebid-api；order 不能依赖 auction 域，只依赖契约）。livebid-common 经 api 传递，
+      不重复声明；spring-web 等到 c 切片写订单查询接口时再补。
+
+      1-7/c 兑现：订单查询接口要 @RestController / @GetMapping，补 spring-web（只含注解，
+      不含 Tomcat，与 auction 同款纪律）；直接使用 Result / PageResult / BusinessException /
+      PageQuery，所以显式声明 livebid-common（「谁用谁声明」，不靠 api 传递）；
+      分页入参要 @Pattern，补 jakarta.validation-api（只引 API、实现由 app 提供）；
+      列表接口的 @ParameterObject 在 springdoc starter-common，optional=true 限在编译期。
     -->
     <dependencies>
         <dependency>
@@ -24,11 +41,99 @@
             <artifactId>jackson-annotations</artifactId>
         </dependency>
 
+        <!-- @ConfigurationProperties / @EnableConfigurationProperties -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot</artifactId>
+        </dependency>
+
+        <!-- 跨域契约：OrderCommandApi / OrderCreateCommand。order 是契约的实现方 -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-api</artifactId>
+        </dependency>
+
+        <!-- 统一返回体 Result、分页契约 PageQuery / PageResult、业务异常。本模块直接使用它们 -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-common</artifactId>
+        </dependency>
+
+        <!-- 只提供 @RestController / @GetMapping / @PathVariable 等注解，不含 Tomcat 与 MVC 运行时 -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-web</artifactId>
+        </dependency>
+
+        <!-- 查询对象上的 @Pattern。只引 API、不引实现（Hibernate Validator 由 app 提供） -->
+        <dependency>
+            <groupId>jakarta.validation</groupId>
+            <artifactId>jakarta.validation-api</artifactId>
+        </dependency>
+
+        <!-- 只为列表接口的 @ParameterObject（把分页对象展开成独立查询参数），理由同 auction -->
+        <dependency>
+            <groupId>org.springdoc</groupId>
+            <artifactId>springdoc-openapi-starter-common</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- @Mapper / @Param，传递引入 spring-context（@Component）与 spring-jdbc（DuplicateKeyException） -->
+        <dependency>
+            <groupId>org.mybatis.spring.boot</groupId>
+            <artifactId>mybatis-spring-boot-starter</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>
             <optional>true</optional>
         </dependency>
+
+        <!-- ===== 阶段4：独立服务（端口 8084）运行期与共享支撑 =====
+             order 是 OrderCommandApi 契约的实现方（被 auction 通过 Feign 调用），
+             自己不调其他服务，因此不引 livebid-remote / loadbalancer。 -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-web-support</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.alibaba.cloud</groupId>
+            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
+        </dependency>
+        <!-- 数据库驱动：订单表持久化需要，代码不 import、仅运行期加载 -->
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <scope>runtime</scope>
+        </dependency>
     </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
 
 </project>

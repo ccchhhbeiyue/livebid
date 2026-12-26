@@ -1,0 +1,17 @@
+# 直播间服务（端口 8082）—— 开播下播、房间详情、在线人数
+server:
+  port: 8082
+
+spring:
+  application:
+    name: livebid-room
+  config:
+    import: classpath:livebid-shared.yml
+
+livebid:
+  live:
+    # 直播视频（自建 WebRTC：MediaMTX WHIP/WHEP）。
+    # webrtc-base-url 是 MediaMTX 的 HTTP 信令基础地址；开播时后端按
+    # stream_url = {webrtc-base-url}/{roomCode} 写入 live_room，下播清空。
+    # 前端在 stream_url 后拼 /whip（商家推流）或 /whep（观众拉流）。
+    webrtc-base-url: ${WEBRTC_BASE_URL:http://localhost:8889}

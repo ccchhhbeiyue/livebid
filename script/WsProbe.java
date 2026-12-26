@@ -9,6 +9,8 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 阶段1-5 的 WebSocket 冒烟客户端（JDK 单文件运行）。
@@ -57,12 +59,21 @@ public class WsProbe {
         check("连接后收到 connected", connected != null && connected.contains("\"type\":\"connected\""), "回包=" + connected);
         check("connected 带回 roomId", connected != null && connected.contains("\"roomId\":" + roomId), "roomId=" + roomId);
         check("首条连接 onlineCount=1", connected != null && connected.contains("\"onlineCount\":1"), "回包=" + connected);
+        // 3-1 时钟对齐：建连确认帧附带服务端时刻（允许 10s 容差：只验「是服务端当前时刻」而不是固定值）
+        long connectedAt = System.currentTimeMillis();
+        check("connected 带服务端时刻 serverTimeMillis（±10s）",
+                withinSkew(connected, "serverTimeMillis", connectedAt, 10_000L), "回包=" + connected);
 
-        // ---- 2 心跳：ping → pong --------------------------------------------
-        p1.send("{\"type\":\"ping\"}");
+        // ---- 2 心跳：ping → pong（3-1：回包带回服务端时刻并回显 clientTs）----
+        long pingSentAt = System.currentTimeMillis();
+        p1.send("{\"type\":\"ping\",\"clientTs\":" + pingSentAt + "}");
         String pong = p1.take(3000);
         check("ping 得到 pong", pong != null && pong.contains("\"type\":\"pong\""), "回包=" + pong);
         check("pong 带时间戳", pong != null && pong.contains("\"ts\":"), "回包=" + pong);
+        check("pong 的 ts 是服务端当前时刻（±10s）",
+                withinSkew(pong, "ts", pingSentAt, 10_000L), "回包=" + pong);
+        check("pong 回显客户端 clientTs（时钟偏移 RTT 估算用）",
+                pong != null && pong.contains("\"clientTs\":" + pingSentAt), "回包=" + pong);
 
         // ---- 3 在线计数：第二条连接看到 2 -----------------------------------
         Probe p2 = connect(roomUrl);
@@ -126,6 +137,22 @@ public class WsProbe {
         }
     }
 
+    /**
+     * 从扁平 JSON 文本中取指定数字字段，判断它是否落在 baseMillis 的 ±tolerance 内。
+     * 用正则而不是引 JSON 库：探测程序的回包都是扁平对象，没必要为此加依赖。
+     */
+    private static boolean withinSkew(String json, String field, long baseMillis, long tolerance) {
+        if (json == null) {
+            return false;
+        }
+        Matcher matcher = Pattern.compile("\"" + field + "\":(\\d+)").matcher(json);
+        if (!matcher.find()) {
+            return false;
+        }
+        long ts = Long.parseLong(matcher.group(1));
+        return Math.abs(ts - baseMillis) <= tolerance;
+    }
+
     private static Probe connect(String url) {
         Probe probe = new Probe();
         WebSocket ws = HttpClient.newHttpClient()
@@ -137,12 +164,30 @@ public class WsProbe {
         return probe;
     }
 
+    /**
+     * 判定一次非法握手是否被拒。
+     * <p>
+     * 单体直连时服务端在握手阶段就回 404，buildAsync 直接抛异常。
+     * 阶段4 拆分后 ws 经网关（Spring Cloud Gateway）代理：网关先与客户端完成 101 升级，
+     * 再连下游 notify；notify 的握手拦截器拒绝后网关立即关闭客户端连接 ——
+     * 客户端拿不到 connected 首帧，看到的是「连上即断」。
+     * 两种拓扑都算“拒入”：连接直接失败，或连上但没收到 connected 即关闭/无消息。
+     */
     private static boolean handshakeFails(String url) {
+        Probe probe;
         try {
-            connect(url).close();
-            return false;
+            probe = connect(url);
         } catch (Exception e) {
             return true;
+        }
+        try {
+            String first = probe.takeRaw(2000);
+            return first == null || first.startsWith("__") || !first.contains("\"type\":\"connected\"");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } finally {
+            probe.close();
         }
     }
 
@@ -179,6 +224,11 @@ public class WsProbe {
 
         private void send(String text) {
             ws.sendText(text, true).join();
+        }
+
+        /** 取一条原始收件箱消息（含 __CLOSE__ / __ERROR__ 内部标记）；超时返回 null。 */
+        private String takeRaw(long timeoutMillis) throws InterruptedException {
+            return inbox.poll(timeoutMillis, TimeUnit.MILLISECONDS);
         }
 
         /** 取一条消息；超时返回 null。关闭帧与错误帧也算"没收到业务消息"。 */

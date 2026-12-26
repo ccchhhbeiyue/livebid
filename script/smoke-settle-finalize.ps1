@@ -1,4 +1,4 @@
-# ============================================================================
+﻿# ============================================================================
 # 阶段1-6 d3 冒烟：第二段落锤（成交/流拍）+ 兜底 + 房间清理 + 事件
 #
 # 验的是「冻结之后」这一段：
@@ -7,11 +7,16 @@
 #   3. 兜底：热态键被删（模拟 Redis 丢 key）→ 必须按 bid_record 重建并成交，
 #      绝不能因为「读不到热态」就判流拍 —— 那是资损方向的错误；
 #   4. 房间守卫：第二段延迟执行时，主播已开了下一件拍品 → 不得把新拍品清掉；
-#   5. 幂等：重复扫描不改动终态，error.log 全程无增长。
+#   5. 幂等：重复扫描不改动终态，error.log 全程无增长；
+#   6. 建单（1-7/b）：成交 → 同一事务内创建订单（快照完整、支付截止=落锤时刻+30m），
+#      流拍不建单；第二段重跑撞 uk_goods → 幂等返回存量订单号，不产生第二单。
 #
-# 【为什么场景 1/2 要把 protectMillis 改成 0】
-# duration 只有 2 秒，出价必然落在 15 秒保护窗口内，不关掉顺延的话结束时刻会被推到
-# 15 秒后、断言时间全要跟着漂。顺延本身由 d2 的场景 3 黑盒覆盖过，这里不重复验。
+# 【为什么场景 1/2 要用白盒改热态 endMillis】
+# 新规则（2-1）：开拍 30s 内无人出价流拍；出价后每手重置为 now + 5s 静默 + 5s 确认。
+# 本脚本验的是「冻结之后」这一段，等真实 10s 周期既慢又没必要 ——
+# 场景 1 出价成功后用 redis-cli 把 endMillis 收到 0.8s 后，下一轮 1s 扫描即落锤；
+# 场景 2 直接把首手窗口 endMillis 改到过去，模拟 30s 无人出价到期流拍。
+# 规则本身的真实时序由 smoke-bid-rule.ps1 覆盖。
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
@@ -97,10 +102,12 @@ function Bid($token, $goodsId, $price) {
 }
 
 $goodsIds = @()
-function New-Goods([string]$title, [double]$startYuan, [double]$stepYuan, [int]$durationSec) {
+# 场景1 建出的订单号，供场景4 重跑后比对「订单号不变」。
+$orderIdG1 = ''
+function New-Goods([string]$title, [double]$startYuan, [double]$stepYuan) {
     $g = (Invoke-Case POST "$root/goods" @{
             roomId = $script:roomId; goodsName = $title; startPrice = $startYuan
-            stepPrice = $stepYuan; durationSeconds = $durationSec
+            stepPrice = $stepYuan
         } $Anchor.Token).Json.data
     if (-not $g) { throw "挂拍品失败：$title" }
     $s = Invoke-Case POST "$root/goods/$g/start" $null $Anchor.Token
@@ -162,18 +169,39 @@ try {
     $probe1 = Start-Probe $roomId 12000 'sold'
     Start-Sleep -Milliseconds 2500
 
-    $a = New-Goods '落锤成交拍品' 100.00 10.00 2
+    $a = New-Goods '落锤成交拍品' 100.00 10.00
     $g1 = $a.GoodsId
-    Invoke-Redis @('HSET', $a.Key, 'protectMillis', '0') | Out-Null
     $r = Bid $AudA.Token $g1 110
     Report '出价 110 成功' ($r.Status -eq 200 -and $r.Json.code -eq 20000) "HTTP=$($r.Status) code=$($r.Json.code)"
+    $aSoon = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() + 800
+    Invoke-Redis @('HSET', $a.Key, 'endMillis', "$aSoon") | Out-Null
 
-    Start-Sleep -Seconds 5     # 2 秒到期 + 1 秒扫描 + 第二段
+    Start-Sleep -Seconds 5     # 0.8 秒到期 + 1 秒扫描 + 第二段
     $row = Get-GoodsRow $g1
     Report '终态 status=3（已成交）' ($row[0] -eq '3') "status=$($row[0])"
     Report '成交价 110.00' ($row[1] -eq '110.00') "current_price=$($row[1])"
     Report '买受人=观众A' ([string]$row[2] -eq [string]$AudA.UserId) "top_user_id=$($row[2]) 期望=$($AudA.UserId)"
     Report '出价次数=1' ($row[3] -eq '1') "bid_count=$($row[3])"
+
+    # ---- 1-7/b 订单侧断言：成交必须在同一事务内建单 --------------------------
+    $oc = (Get-DbRow "select count(*) from auction_order where goods_id = $g1")[0]
+    Report '成交后已创建订单（且仅 1 条）' ($oc -eq '1') "订单数=$oc"
+    if ($oc -eq '1') {
+        $o = Get-DbRow ("select order_id, status, buyer_id, seller_id, deal_price, goods_name, " +
+            "ifnull(final_bid_id, 'NULL'), timestampdiff(second, settle_time, pay_expire_time), room_id " +
+            "from auction_order where goods_id = $g1")
+        $orderIdG1 = [string]$o[0]
+        $bidRec = (Get-DbRow "select record_id from bid_record where goods_id = $g1 and status = 1")[0]
+        Report '订单存在雪花订单号（非空非零）' ($o[0] -ne 'NULL' -and [long]$o[0] -gt 0) "order_id=$($o[0])"
+        Report '订单初始状态=0（待支付）' ($o[1] -eq '0') "status=$($o[1])"
+        Report '订单买受人=落锤最高出价人 A' ([string]$o[2] -eq [string]$AudA.UserId) "buyer_id=$($o[2]) 期望=$($AudA.UserId)"
+        Report '订单卖家=拍品归属主播（快照）' ([string]$o[3] -eq [string]$Anchor.UserId) "seller_id=$($o[3]) 期望=$($Anchor.UserId)"
+        Report '订单成交价快照=110.00' ($o[4] -eq '110.00') "deal_price=$($o[4])"
+        Report '订单商品名快照=落锤成交拍品' ($o[5] -eq '落锤成交拍品') "goods_name=$($o[5])"
+        Report 'final_bid_id 指向唯一有效出价流水' ([string]$o[6] -eq [string]$bidRec) "final_bid_id=$($o[6]) 流水=$bidRec"
+        Report '支付截止=落锤后 30 分钟（1800 秒）' ($o[7] -eq '1800') "差值秒=$($o[7])"
+        Report '订单 room_id 正确' ([string]$o[8] -eq [string]$roomId) "room_id=$($o[8])"
+    }
 
     $cur = (Get-DbRow "select ifnull(current_goods_id, 'NULL') from live_room where room_id = $roomId")[0]
     Report '房间当前拍品已清空' ($cur -eq 'NULL') "current_goods_id=$cur"
@@ -208,8 +236,10 @@ try {
     $probe2 = Start-Probe $roomId 10000 'unsold'
     Start-Sleep -Milliseconds 2500
 
-    $b = New-Goods '落锤流拍拍品' 100.00 10.00 2
+    $b = New-Goods '落锤流拍拍品' 100.00 10.00
     $g2 = $b.GoodsId
+    # 无人出价：把首手窗口的 endMillis 直接改到过去，模拟 30s 窗口到期流拍。
+    Invoke-Redis @('HSET', $b.Key, 'endMillis', '1') | Out-Null
 
     Start-Sleep -Seconds 5
     $row = Get-GoodsRow $g2
@@ -219,6 +249,8 @@ try {
     Report '流拍时 bid_count=0' ($row[3] -eq '0') "bid_count=$($row[3])"
     $cur = (Get-DbRow "select ifnull(current_goods_id, 'NULL') from live_room where room_id = $roomId")[0]
     Report '流拍后房间当前拍品已清空' ($cur -eq 'NULL') "current_goods_id=$cur"
+    $oc2 = (Get-DbRow "select count(*) from auction_order where goods_id = $g2")[0]
+    Report '流拍不建单（订单数 0）' ($oc2 -eq '0') "订单数=$oc2"
 
     $events = Read-Probe $probe2
     $settles = @($events | Where-Object { $_.type -eq 'settle' })
@@ -235,9 +267,8 @@ try {
     # ========================================================================
     Write-Output ''
     Write-Output '---------- 场景3 热态丢失 → bid_record 兜底 ----------'
-    $c = New-Goods '落锤兜底拍品' 100.00 10.00 2
+    $c = New-Goods '落锤兜底拍品' 100.00 10.00
     $g3 = $c.GoodsId
-    Invoke-Redis @('HSET', $c.Key, 'protectMillis', '0') | Out-Null
     $r = Bid $AudA.Token $g3 110
     Report 'A 出价 110 成功' ($r.Status -eq 200) "HTTP=$($r.Status)"
     $r = Bid $AudB.Token $g3 120
@@ -255,12 +286,23 @@ try {
     Report '兜底成交价=流水最高价 120.00' ($row[1] -eq '120.00') "current_price=$($row[1])"
     Report '兜底买受人=出价最高的观众B' ([string]$row[2] -eq [string]$AudB.UserId) "top_user_id=$($row[2]) 期望=$($AudB.UserId)"
     Report '兜底出价次数=有效流水条数 2' ($row[3] -eq '2') "bid_count=$($row[3])"
-    Report '兜底顺延次数记 0（流水推不出）' ($row[4] -eq '0') "extend_count=$($row[4])"
+    Report '兜底 extend_count 记 0（2-1 取消顺延后恒 0）' ($row[4] -eq '0') "extend_count=$($row[4])"
     Report '兜底 top_bid_time 取自最高价那条流水' ($row[6] -ne 'NULL') "top_bid_time=$($row[6])"
 
     $tail = Get-Content -Path (Join-Path $repoRoot 'logs\livebid.log') -Tail 8000 -Encoding UTF8
     $warn = @($tail | Select-String -Pattern '热态丢失')
     Report '日志留下「热态丢失」WARN 痕迹' ($warn.Count -ge 1) "命中=$($warn.Count)"
+
+    # 兜底成交同样要建单（建单在第二段，与快照来路无关），且买受人/价格取自重建快照。
+    $oc3 = (Get-DbRow "select count(*) from auction_order where goods_id = $g3")[0]
+    Report '兜底成交也建单（订单数 1）' ($oc3 -eq '1') "订单数=$oc3"
+    if ($oc3 -eq '1') {
+        $o3 = Get-DbRow "select buyer_id, deal_price, ifnull(final_bid_id, 'NULL') from auction_order where goods_id = $g3"
+        $recB = (Get-DbRow "select record_id from bid_record where goods_id = $g3 and status = 1 order by bid_price desc limit 1")[0]
+        Report '兜底订单买受人=观众B' ([string]$o3[0] -eq [string]$AudB.UserId) "buyer_id=$($o3[0]) 期望=$($AudB.UserId)"
+        Report '兜底订单成交价=120.00' ($o3[1] -eq '120.00') "deal_price=$($o3[1])"
+        Report '兜底订单 final_bid_id=最高价流水' ([string]$o3[2] -eq [string]$recB) "final_bid_id=$($o3[2]) 流水=$recB"
+    }
 
     # ========================================================================
     # 场景 4：第二段延迟执行时不得清掉主播新开的拍品
@@ -269,7 +311,7 @@ try {
     Write-Output '---------- 场景4 房间清理守卫 ----------'
     # 先开下一件拍品 B（房间当前拍品指向 B），再把已成交的 A 白盒退回 status=2，
     # 让扫描器把 A 的第二段「延迟重跑」一遍 —— 此刻 clearCurrentGoods 的守卫必须拦住。
-    $d = New-Goods '落锤守卫拍品' 100.00 10.00 300
+    $d = New-Goods '落锤守卫拍品' 100.00 10.00
     $g4 = $d.GoodsId
     Invoke-MySql "update auction_goods set status = 2 where goods_id = $g1"
     $st = (Get-GoodsRow $g1)[0]
@@ -284,6 +326,15 @@ try {
     Report 'B 的热态键仍在（没被误清）' ($exB -eq '1') "EXISTS=$exB"
     $cur = (Get-DbRow "select ifnull(current_goods_id, 'NULL') from live_room where room_id = $roomId")[0]
     Report '房间当前拍品仍指向 B（没被落锤误清）' ([string]$cur -eq [string]$g4) "current_goods_id=$cur 期望=$g4"
+
+    # 第二段重跑会对同一拍品再次发起建单 —— 必须撞 uk_goods 后幂等返回，不能产生第二单。
+    $oc4 = (Get-DbRow "select count(*) from auction_order where goods_id = $g1")[0]
+    Report '第二段重跑不产生第二张订单（uk_goods 守卫）' ($oc4 -eq '1') "订单数=$oc4"
+    $o4 = (Get-DbRow "select order_id from auction_order where goods_id = $g1")[0]
+    Report '重跑后订单号不变（幂等返回存量）' ([string]$o4 -eq $orderIdG1) "order_id=$o4 期望=$orderIdG1"
+    $tail2 = Get-Content -Path (Join-Path $repoRoot 'logs\livebid.log') -Tail 4000 -Encoding UTF8
+    $idem = @($tail2 | Select-String -Pattern '重复创建命中幂等')
+    Report '日志留下幂等命中痕迹' ($idem.Count -ge 1) "命中=$($idem.Count)"
 
     # ========================================================================
     # 场景 5：幂等
@@ -301,6 +352,7 @@ try {
 }
 finally {
     if ($roomId) {
+        Invoke-MySql "delete from auction_order where room_id = $roomId"
         Invoke-MySql "delete from bid_record where room_id = $roomId"
         Invoke-MySql "delete from auction_goods where room_id = $roomId"
     }

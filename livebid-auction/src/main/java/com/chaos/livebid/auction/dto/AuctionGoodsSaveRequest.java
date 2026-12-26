@@ -3,8 +3,6 @@ package com.chaos.livebid.auction.dto;
 import com.chaos.livebid.auction.entity.AuctionGoods;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Digits;
-import jakarta.validation.constraints.Max;
-import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -71,6 +69,10 @@ public class AuctionGoodsSaveRequest {
     @Size(max = 255, message = "主图 URL 最多 255 个字符")
     private String goodsImg;
 
+    /** 拍品视频 URL（2-2 扩展）：上传通道即 /files/upload 返回的站内相对地址；null 表示无视频 */
+    @Size(max = 255, message = "视频 URL 最多 255 个字符")
+    private String goodsVideo;
+
     /**
      * 图文详情，列为 TEXT（上限 65535 <b>字节</b>，不是字符）。
      * <p>
@@ -115,18 +117,6 @@ public class AuctionGoodsSaveRequest {
     private BigDecimal fixedPrice;
 
     /**
-     * 竞拍时长（秒）。
-     * <p>
-     * 上限 4 小时不是随便定的：duration 决定延时落锤任务的触发时刻，
-     * 写成 3 年就会在延时队列里压一条永不触发的任务，
-     * 而这类"占着内存但永远不执行"的数据最难被发现。
-     */
-    @NotNull(message = "必须指定竞拍时长")
-    @Min(value = 1, message = "竞拍时长至少 1 秒")
-    @Max(value = 4 * 60 * 60, message = "竞拍时长最多 4 小时")
-    private Integer durationSeconds;
-
-    /**
      * 乐观锁版本号。仅编辑时必填，由 GET 详情的返回值原样带回。
      * <p>
      * 不加 @NotNull：新增时它本就该是 null（由数据库默认值 0 起步）。
@@ -153,11 +143,11 @@ public class AuctionGoodsSaveRequest {
         entity.setRoomId(roomId);
         entity.setGoodsName(goodsName);
         entity.setGoodsImg(goodsImg);
+        entity.setGoodsVideo(goodsVideo);
         entity.setDetail(detail);
         entity.setStartPrice(startPrice);
         entity.setStepPrice(stepPrice);
         entity.setFixedPrice(fixedPrice);
-        entity.setDurationSeconds(durationSeconds);
         entity.setVersion(version);
         return entity;
     }

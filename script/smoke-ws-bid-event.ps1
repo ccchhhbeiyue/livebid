@@ -71,7 +71,7 @@ $r = Invoke-Case POST "$root/rooms" @{ roomTitle = '事件冒烟间' } $Anchor.T
 $roomCode = $r.Json.data
 if (-not $roomCode) { throw '建房失败，无法继续' }
 $roomId = [long]((Invoke-Case GET "$root/rooms/$roomCode" $null $null).Json.data.roomId)
-$goodsId = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '事件冒烟拍品'; startPrice = 100.00; stepPrice = 10.00; durationSeconds = 300 } $Anchor.Token).Json.data
+$goodsId = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '事件冒烟拍品'; startPrice = 100.00; stepPrice = 10.00 } $Anchor.Token).Json.data
 if (-not $goodsId) { throw '挂拍品失败，无法继续' }
 Invoke-Case POST "$root/rooms/$roomCode/start" $null $Anchor.Token | Out-Null
 $r = Invoke-Case POST "$root/goods/$goodsId/start" $null $Anchor.Token

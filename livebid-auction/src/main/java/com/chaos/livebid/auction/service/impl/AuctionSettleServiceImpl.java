@@ -1,5 +1,9 @@
 package com.chaos.livebid.auction.service.impl;
 
+import com.chaos.livebid.api.OrderCommandApi;
+import com.chaos.livebid.api.OrderCreateCommand;
+import com.chaos.livebid.api.PlatformBidResultCommand;
+import com.chaos.livebid.api.PlatformSyncApi;
 import com.chaos.livebid.api.RankDiff;
 import com.chaos.livebid.api.RankEntry;
 import com.chaos.livebid.api.RoomCommandApi;
@@ -20,10 +24,11 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * 落锤结算实现（1-6）。
@@ -45,7 +50,7 @@ import java.util.List;
  * 第一段与第二段在同一个类里互相调用，而 Spring 的事务代理不拦截同类内部调用 ——
  * 在 finalizeSettle 上标 @Transactional 会<b>静默失效</b>（注解还在、事务没有），
  * 这类故障只在"两个写本该同生共死却各自提交"时才暴露。
- * 编程式事务还让"状态推进与房间清理在同一个事务里"在代码里显式可见。
+ * 编程式事务还让"状态推进、订单创建与房间清理在同一个事务里"在代码里显式可见（1-7/b 把建单并入）。
  */
 @Slf4j
 @Service
@@ -75,33 +80,42 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
     private final BidRecordMapper bidRecordMapper;
     private final BidRankService bidRankService;
     private final RoomCommandApi roomCommandApi;
+    private final OrderCommandApi orderCommandApi;
     private final RoomEventPublisher roomEventPublisher;
     private final SettleProperties settleProperties;
     private final TransactionTemplate transactionTemplate;
+    private final Clock clock;
+    private final PlatformSyncApi platformSyncApi;
 
     public AuctionSettleServiceImpl(BidHotStateStore bidHotStateStore,
                                     AuctionGoodsMapper auctionGoodsMapper,
                                     BidRecordMapper bidRecordMapper,
                                     BidRankService bidRankService,
                                     RoomCommandApi roomCommandApi,
+                                    OrderCommandApi orderCommandApi,
                                     RoomEventPublisher roomEventPublisher,
                                     SettleProperties settleProperties,
-                                    TransactionTemplate transactionTemplate) {
+                                    TransactionTemplate transactionTemplate,
+                                    Clock clock,
+                                    PlatformSyncApi platformSyncApi) {
         this.bidHotStateStore = bidHotStateStore;
         this.auctionGoodsMapper = auctionGoodsMapper;
         this.bidRecordMapper = bidRecordMapper;
         this.bidRankService = bidRankService;
         this.roomCommandApi = roomCommandApi;
+        this.orderCommandApi = orderCommandApi;
         this.roomEventPublisher = roomEventPublisher;
         this.settleProperties = settleProperties;
         this.transactionTemplate = transactionTemplate;
+        this.clock = clock;
+        this.platformSyncApi = platformSyncApi;
     }
 
     /**
      * {@inheritDoc}
      * <p>
      * 【为什么判定时刻用应用时钟】
-     * 出价用的是 {@code System.currentTimeMillis()}，落锤必须与它同源：
+     * 出价与落锤都取自注入的统一 {@code Clock}（3-1 ClockConfig），必须同源：
      * 两个判定若一个看应用时钟、一个看 DB 时钟，边界上就会出现
      * "出价认为还没过期、落锤认为已到期"的错位。Redis 的 endMillis 由 DB 时钟在开拍时写下，
      * 这个偏差只影响"实际结束时刻比计划早或晚几秒"，不影响一货不卖两人 ——
@@ -137,11 +151,11 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
      */
     private boolean freeze(AuctionGoods goods) {
         Long goodsId = goods.getGoodsId();
-        // 未到期时 Lua 不动热态（顺延中的拍品每轮都会走到这里，被回一个 NOT_DUE）。
-        SettleOutcome outcome = bidHotStateStore.settle(goodsId, System.currentTimeMillis(),
+        // 未到期时 Lua 不动热态（2-1 起扫描器每轮扫全部竞拍中拍品，未到期的都回 NOT_DUE）。
+        SettleOutcome outcome = bidHotStateStore.settle(goodsId, clock.millis(),
                 settleProperties.rankTtlSeconds());
         if (outcome.isNotDue()) {
-            log.debug("拍品尚未到期（多为防绝杀顺延）goodsId={}, 结束时刻epochMillis={}", goodsId, outcome.endMillis());
+            log.debug("拍品尚未到期（首手窗口或重置周期未走完）goodsId={}, 结束时刻epochMillis={}", goodsId, outcome.endMillis());
             return false;
         }
         if (outcome.isNotFound()) {
@@ -158,7 +172,7 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
                     goodsId, goods.getStatus(), dealPrice);
             return false;
         }
-        log.info("拍品落锤冻结 goodsId={}, 成交价={}元, 最高出价人={}, 出价次数={}, 顺延次数={}",
+        log.info("拍品落锤冻结 goodsId={}, 成交价={}元, 最高出价人={}, 出价次数={}, 顺延次数={}（2-1 起恒 0）",
                 goodsId, dealPrice, outcome.topUserId(), outcome.bidCount(), outcome.extendCount());
         return true;
     }
@@ -175,8 +189,9 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
      * bid_record 是不可丢的真相源，按它重建快照才是正确姿势（与出价链路的灾难恢复同源）。
      * <p>
      * 【顺延次数为什么只能记 0】
-     * 顺延只发生在 Redis 里、流水不记录它，任何事后推算都会把"到顶未顺延"与"顺延了"混为一谈。
-     * 记 0 并打 WARN，把"这个数不可信"这件事留在日志里，而不是伪造一个看起来正常的值。
+     * 2-1 取消防绝杀顺延后，正常路径也恒为 0；本路径同样记 0。
+     * 即使将来恢复顺延，顺延只发生在 Redis 里、流水不记录它，
+     * 任何事后推算都会把"到顶未顺延"与"顺延了"混为一谈 —— 不应伪造一个看起来正常的数值。
      *
      * @return true 表示 DB 现在处于结算中，可以接第二段
      */
@@ -202,7 +217,7 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
         Long topUserId = top != null ? top.getUserId() : null;
         LocalDateTime topBidTime = top != null ? top.getServerTime() : null;
         int bidCount = (int) validCount;
-        log.warn("拍品热态丢失，按 bid_record 重建结算快照 goodsId={}, 有效出价={}次, 最高出价人={}, 成交价={}元；顺延次数无法从流水推算，记 0",
+        log.warn("拍品热态丢失，按 bid_record 重建结算快照 goodsId={}, 有效出价={}次, 最高出价人={}, 成交价={}元；顺延次数记 0",
                 goodsId, bidCount, topUserId, dealPrice);
 
         int rows = auctionGoodsMapper.markSettling(goodsId, dealPrice, topUserId, topBidTime, bidCount, 0);
@@ -226,6 +241,13 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
      * 留下一间"当前拍品指向已落锤拍品"的房间。同事务后，失败即回滚，
      * 拍品仍停在 status=2，下一轮被重新捞出来重试。
      * <p>
+     * 【为什么订单也在本事务内创建（1-7/b）】
+     * 成交状态与订单必须同生共死：若订单在事务外创建，状态已提交而建单失败，
+     * 拍品就成了"已成交但没有订单"的悬空事实 —— 恢复扫描不会再捞它（status 已是 3），
+     * 没有任何一方会补建。放进事务后，建单失败即回滚，拍品留在 status=2 下轮重试；
+     * 上次尝试生成的订单号随回滚消失，重试重新生成，无残留、无需补偿。
+     * 流拍不建单 —— order 域只对"成交事实"负责，流拍判定留在拍卖侧。
+     * <p>
      * 【为什么房间清理命中 0 行不算失败】
      * 第二段可能因重试而延迟执行，那时主播可能已经开了下一件拍品；
      * 房间也可能已下播。这两种"没命中"都是正常结果，不能据此回滚成交。
@@ -247,6 +269,11 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
             if (advanced == 0) {
                 return 0;
             }
+            if (finalStatus == STATUS_SOLD) {
+                // 建单加入本事务（理由见方法头注释）。重跑时撞 uk_goods，
+                // 由 order 域做幂等返回，不会产生第二张订单。
+                orderCommandApi.createForSoldGoods(buildOrderCommand(latest));
+            }
             int roomRows = roomCommandApi.clearCurrentGoods(roomId, goodsId);
             if (roomRows == 0) {
                 log.debug("房间当前拍品已不是本拍品（主播已开下一件或房间已下播），无需清理 goodsId={}, roomId={}",
@@ -266,6 +293,61 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
         // 推送放在事务提交之后（execute 返回即已提交）：推送是尽力送达，
         // 绝不能因为它失败而回滚一件已经成交的拍品。
         publishSettleEvent(latest);
+        // 3-3 平台联动：同样在提交之后，异步执行且吞异常 —— 平台不可用绝不能回滚成交结果
+        notifyPlatformSettle(latest);
+    }
+
+    /**
+     * 组装建单命令（1-7/b）。
+     * <p>
+     * 快照字段（商品名、成交价、买卖双方、落锤时刻）全部取自 latest ——
+     * 第一段回写后的权威行，不再回查拍品或 Redis。唯一需要回查的是
+     * finalBidId（决定成交的那笔出价流水 ID）：auction_goods 没有这一列，
+     * 只能按"有效出价里价格最高的那条"取（理由见 BidRecordMapper 的注释），
+     * 且必须校验它与结算快照一致才敢用 —— 见 resolveFinalBidId。
+     */
+    private OrderCreateCommand buildOrderCommand(AuctionGoods goods) {
+        BidRecord top = bidRecordMapper.selectTopValidByGoodsId(goods.getGoodsId());
+        return new OrderCreateCommand(
+                goods.getGoodsId(),
+                goods.getRoomId(),
+                goods.getTopUserId(),
+                goods.getSellerId(),
+                goods.getGoodsName(),
+                goods.getCurrentPrice(),
+                resolveFinalBidId(goods, top),
+                goods.getActualEndTime());
+    }
+
+    /**
+     * 从最高有效流水解析 finalBidId，与结算快照不符时宁缺毋滥（1-7/b）。
+     * <p>
+     * 【为什么不能无脑取最高流水的 record_id】
+     * 出价链路是"Lua 接受 → 同步落库"，两者之间有毫秒级窗口：若最后一笔出价刚被
+     * Lua 接受、流水还没插入 bid_record 时恰好被本段冻结，DB 里"价格最高的流水"
+     * 就是<b>上一笔</b>。此时取它等于给订单记一个错的溯源依据 —— 对账时把成交
+     * 归因到错误的出价人，比缺一个流水号麻烦得多。
+     * 只有价格与买受人都一致才使用，不一致记 null 并留 WARN：
+     * 订单没有 finalBidId 只是"溯源链断了一节"，写错则是"溯源链指向错误事实"。
+     */
+    private Long resolveFinalBidId(AuctionGoods goods, BidRecord top) {
+        if (top == null) {
+            // 正常路径下快照有 topUserId 就必然有流水（同步落库）；恢复路径更是从流水重建的快照。
+            // 走到这里只可能是落库窗口的极端形态，如实记空。
+            log.warn("成交拍品查不到有效出价流水，finalBidId 记空 goodsId={}, 买受人={}",
+                    goods.getGoodsId(), goods.getTopUserId());
+            return null;
+        }
+        boolean samePrice = top.getBidPrice() != null && goods.getCurrentPrice() != null
+                && top.getBidPrice().compareTo(goods.getCurrentPrice()) == 0;
+        boolean sameUser = Objects.equals(top.getUserId(), goods.getTopUserId());
+        if (!samePrice || !sameUser) {
+            log.warn("最高有效流水与结算快照不一致，finalBidId 记空 goodsId={}, 快照价={}, 快照买受人={}, 流水价={}, 流水出价人={}",
+                    goods.getGoodsId(), goods.getCurrentPrice(), goods.getTopUserId(),
+                    top.getBidPrice(), top.getUserId());
+            return null;
+        }
+        return top.getRecordId();
     }
 
     /**
@@ -284,7 +366,7 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
             List<RankEntry> top = bidRankService.top(goods.getGoodsId(), PUSH_RANK_TOP);
             RankDiff finalRank = top.isEmpty() ? null : new RankDiff(1, top.size(), top);
             long endMillis = goods.getActualEndTime() == null ? 0L
-                    : goods.getActualEndTime().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+                    : goods.getActualEndTime().atZone(clock.getZone()).toInstant().toEpochMilli();
             roomEventPublisher.publish(new RoomEvent(
                     RoomEvent.TYPE_SETTLE,
                     goods.getRoomId(),
@@ -301,15 +383,39 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
     }
 
     /**
+     * 向平台同步落锤结果（3-3 出站联动）。
+     * <p>
+     * 【为什么在提交之后且不再 try-catch】
+     * 与 publishSettleEvent 同一个位置纪律：事务已提交，同步失败绝不能把成交变回未结算。
+     * 异常防护在 PlatformSyncApi 实现的契约里（异步入队 + 任务壳吞异常），这里按普通调用即可。
+     * <p>
+     * 【settledAtMillis 的取法】
+     * 优先用落锤时刻 actual_end_time（快照字段，DB 写入时按统一 Clock 换算过），
+     * 为空（理论上只有脏数据）时退回当前钟点 —— 不能传 0，平台模型要求正的本地时钟时刻。
+     */
+    private void notifyPlatformSettle(AuctionGoods goods) {
+        long settledAtMillis = goods.getActualEndTime() == null ? clock.millis()
+                : goods.getActualEndTime().atZone(clock.getZone()).toInstant().toEpochMilli();
+        platformSyncApi.onGoodsAuctionSettled(new PlatformBidResultCommand(
+                goods.getRoomId(),
+                goods.getGoodsId(),
+                goods.getTopUserId() != null,
+                goods.getTopUserId() == null ? 0L : goods.getTopUserId(),
+                goods.getCurrentPrice(),
+                goods.getBidCount() == null ? 0 : goods.getBidCount(),
+                settledAtMillis));
+    }
+
+    /**
      * epoch 毫秒 → LocalDateTime（可空）。
      * <p>
      * 无人出价时 Lua 回 0，0 不是有效时刻而应当是"没有" —— 传 0 会让 DB 里出现 1970 年的 top_bid_time，
-     * 与"从未有人出价"混为一谈。时区假设与开拍时换算 endMillis 一致：应用与 DB 同为 Asia/Shanghai。
+     * 与"从未有人出价"混为一谈。时区取自统一 Clock（Asia/Shanghai），与开拍时换算 endMillis 一致。
      */
-    private static LocalDateTime toLocalDateTime(long epochMillis) {
+    private LocalDateTime toLocalDateTime(long epochMillis) {
         if (epochMillis <= 0) {
             return null;
         }
-        return LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), ZoneId.systemDefault());
+        return LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), clock.getZone());
     }
 }

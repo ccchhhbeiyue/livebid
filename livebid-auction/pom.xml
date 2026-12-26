@@ -75,18 +75,19 @@
         </dependency>
 
         <!--
-          只为 AuctionGoodsController#pageByRoom 上的 @ParameterObject。
-          完整理由与权衡见父 pom 的 dependencyManagement 处。
+          springdoc-openapi-starter-common：
+          1) AuctionGoodsController#pageByRoom 上的 @ParameterObject 来自这里；
+          2) 阶段4 独立服务后，它同时也是 SwaggerUiConfigProperties 等运行期类的来源。
 
-          这里必须坦白一件事：它是 starter-common，会传递带入 swagger-core-jakarta
-          等运行期实现，与本模块顶部「只引 API、不引实现」的原则相左。
-          仍然接受它，是因为不加的代价更大：每个 GET 列表接口的文档都是错的。
-          optional=true 至少把它限制在编译期，不向依赖本模块的人传递。
+          ★ 不能标 optional！阶段0 单体时代标 optional 是为了「不向 livebid-app 传染」，
+          当时运行期那一份由 livebid-app 的 webmvc-ui 传递提供。现在本模块自己就是服务，
+          repackage 不打入 optional 依赖，且 webmvc-api 传递的 common 会被这里「最近者优先」
+          覆盖成 optional 副本 —— fat jar 缺 starter-common，启动即报
+          Unable to read meta-data for class org.springdoc.core.properties.SwaggerUiConfigProperties。
         -->
         <dependency>
             <groupId>org.springdoc</groupId>
             <artifactId>springdoc-openapi-starter-common</artifactId>
-            <optional>true</optional>
         </dependency>
 
         <!--
@@ -119,16 +120,75 @@
             <artifactId>lombok</artifactId>
             <optional>true</optional>
         </dependency>
+
+        <!-- ===== 阶段4：独立服务（端口 8083）运行期与共享支撑 ===== -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-web-support</artifactId>
+        </dependency>
+        <!-- 跨服务调用（room/user/order）的 Feign 客户端与 api 契约适配器 -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-remote</artifactId>
+        </dependency>
+        <!-- 开拍/落锤的平台同步事件经 RocketMQ 发出 -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-mq</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <!-- Feign 按服务名（livebid-room 等）路由依赖客户端负载均衡 -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-loadbalancer</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.alibaba.cloud</groupId>
+            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
+        </dependency>
+        <!-- 独立进程后需要 starter 提供连接工厂与 StringRedisTemplate（原先由 livebid-app 带入） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+        <!-- 网关把 /v3/api-docs 与 /swagger-ui/** 路由到本服务（smoke-auth 断言 GET /v3/api-docs 匿名 200） -->
+        <dependency>
+            <groupId>org.springdoc</groupId>
+            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+        </dependency>
+        <!-- 数据库驱动：拍品/出价持久化需要，代码不 import、仅运行期加载 -->
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <scope>runtime</scope>
+        </dependency>
     </dependencies>
 
     <!--
-      不声明 spring-boot-maven-plugin：本模块是被 app 依赖的 library jar，不是可执行程序。
-
       本模块的 mapper XML 放在自己的 src/main/resources/mapper/ 下，跟着代码走。
       这依赖 application.yml 里 mapper-locations 的 classpath*: 前缀（星号不可省）：
       classpath:  只扫第一个匹配的资源根，本 jar 里的 XML 会被静默忽略，
                   故障表现是启动后调用接口才报 Invalid bound statement (not found)；
       classpath*: 扫所有 jar。这是多模块下 MyBatis 最高频的坑。
     -->
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
 
 </project>

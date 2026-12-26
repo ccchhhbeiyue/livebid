@@ -1,0 +1,23 @@
+# 直播平台适配服务（端口 8086）—— 防腐层、模拟适配器、平台同步事件消费
+server:
+  port: 8086
+
+spring:
+  application:
+    name: livebid-platform
+  config:
+    import: classpath:livebid-shared.yml
+
+livebid:
+  platform:
+    # 唯一生效的平台适配器（PlatformConfig 显式 switch 装配）：
+    #   simulated（默认）—— 本地模拟平台适配器；
+    #   douyin           —— 真实平台（抖音开放平台）适配器插槽（只保留类骨架，调用会明确报“未接入”）。
+    provider: ${PLATFORM_PROVIDER:simulated}
+    # 真实平台凭证只走环境变量、绝不进代码仓；provider=douyin 时缺失会在启动期 fail-fast
+    douyin:
+      app-id: ${DOUYIN_APP_ID}
+      app-secret: ${DOUYIN_APP_SECRET}
+    # 模拟平台回调验签密钥（POST /platform/callbacks/simulated 的 HMAC-SHA256 key）
+    simulated:
+      callback-secret: ${SIMULATED_CALLBACK_SECRET:simulated-callback-secret}

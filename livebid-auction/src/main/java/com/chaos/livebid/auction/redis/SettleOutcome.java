@@ -18,7 +18,7 @@ package com.chaos.livebid.auction.redis;
  * @param topUserId        最高出价人；无人出价时为 null。仅 {@code isSettled()} 时有意义
  * @param bidCount         有效出价次数。仅 {@code isSettled()} 时有意义
  * @param topBidTimeMillis 最新有效出价时刻（epoch 毫秒），0 表示无。仅 {@code isSettled()} 时有意义
- * @param extendCount      防绝杀顺延生效次数。仅 {@code isSettled()} 时有意义
+ * @param extendCount      顺延次数（2-1 起恒为 0，返回位保留以维持解析契约）。仅 {@code isSettled()} 时有意义
  * @param endMillis        当前结束时刻。仅 {@code isNotDue()} 时有意义
  */
 public record SettleOutcome(int code,
@@ -35,8 +35,8 @@ public record SettleOutcome(int code,
     }
 
     /**
-     * 还没到期。绝大多数是防绝杀顺延把结束时刻推后了 ——
-     * DB 的 planned_end_time 不回写，扫描器仍会扫到它，所以必须有这个分支。
+     * 还没到期。2-1 起表示"首手窗口未到"或"出价后的重置周期未走完"——
+     * DB 的 planned_end_time 不回写，新规则下扫描器每轮都会扫到它，所以必须有这个分支。
      */
     public boolean isNotDue() {
         return code == BidRedisKeys.CODE_SETTLE_NOT_DUE;

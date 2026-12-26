@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.chaos</groupId>
+        <artifactId>livebid</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>livebid-auth</artifactId>
+    <name>livebid-auth</name>
+    <description>认证共享库：JWT 签发/验签、登录人模型与装配（网关与各业务服务共用）</description>
+
+    <!--
+      阶段4 从 livebid-user 抽出的认证共享库：
+      网关验签与 user 签发必须用同一份实现（同一密钥、同一算法、同一 claims 解析），
+      放共享库是唯一的单一真相源。
+      【依赖纪律】只依赖 common + spring-boot + jjwt，绝不引 web 相关依赖 ——
+      网关（WebFlux）也会依赖本模块，若这里带上 spring-webmvc，网关会在启动时拒绝启动。
+    -->
+    <dependencies>
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-common</artifactId>
+        </dependency>
+
+        <!-- @Configuration / @EnableConfigurationProperties -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot</artifactId>
+        </dependency>
+
+        <!--
+          JWT 三件套（版本由父 pom 锁 0.13.0）。
+          api 编译期可见；impl / jackson 运行期由 ServiceLoader 发现，收窄到 runtime。
+        -->
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-impl</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-jackson</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+    </dependencies>
+
+</project>

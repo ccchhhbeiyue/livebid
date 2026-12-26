@@ -17,7 +17,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
  * 当前工程里只有 {@code AuctionSettleScheduler} 一个调度器，暂无跨模块影响的可能。
  */
 @Configuration
-@EnableConfigurationProperties({BidAntiSnipeProperties.class, SettleProperties.class})
+@EnableConfigurationProperties({AuctionRuleProperties.class, SettleProperties.class})
 @EnableScheduling
 public class AuctionConfig {
 }

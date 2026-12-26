@@ -1,0 +1,21 @@
+# 订单服务（端口 8084）—— 成交订单生成、支付、超时关单
+server:
+  port: 8084
+
+spring:
+  application:
+    name: livebid-order
+  config:
+    import: classpath:livebid-shared.yml
+
+livebid:
+  order:
+    # 机器位（0~1023）。单机开发固定 0；多实例部署时必须逐实例配置不同值（ORDER_WORKER_ID），
+    # 否则同一毫秒内两个实例会生成相同的订单号（订单号是主键，撞了是资损）。
+    worker-id: ${ORDER_WORKER_ID:0}
+    # 支付窗口：建单时 pay_expire_time = 落锤时刻 + 本值（超时关单扫描据此关单）
+    pay-timeout: 30m
+    # 超时关单扫描间隔（毫秒）：★ 必须纯毫秒数，直接喂 @Scheduled 的 fixedDelayString
+    close-scan-interval-ms: 5000
+    # 单轮最多关几单（积压时下一轮继续）
+    close-batch-size: 100

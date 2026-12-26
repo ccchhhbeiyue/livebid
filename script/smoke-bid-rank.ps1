@@ -85,9 +85,9 @@ $r = Invoke-Case POST "$root/rooms" @{ roomTitle = '排名冒烟直播间' } $An
 $roomCode = $r.Json.data
 if (-not $roomCode) { throw '建房失败' }
 $roomId = (Invoke-Case GET "$root/rooms/$roomCode" $null $null).Json.data.roomId
-$g = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '排名冒烟拍品'; startPrice = 100.00; stepPrice = 10.00; durationSeconds = 600 } $Anchor.Token).Json.data
+$g = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '排名冒烟拍品'; startPrice = 100.00; stepPrice = 10.00 } $Anchor.Token).Json.data
 # g2 挂上但不开拍：用来验"拍品存在但无人出价"返回空列表
-$g2 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '排名冒烟未开拍拍品'; startPrice = 100.00; stepPrice = 10.00; durationSeconds = 600 } $Anchor.Token).Json.data
+$g2 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '排名冒烟未开拍拍品'; startPrice = 100.00; stepPrice = 10.00 } $Anchor.Token).Json.data
 if (-not $g -or -not $g2) { throw '挂拍品失败' }
 Invoke-Case POST "$root/rooms/$roomCode/start" $null $Anchor.Token | Out-Null
 $s = Invoke-Case POST "$root/goods/$g/start" $null $Anchor.Token

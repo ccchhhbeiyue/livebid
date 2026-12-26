@@ -1,0 +1,15 @@
+# 文件服务（端口 8087）—— 媒体上传与静态资源访问
+server:
+  port: 8087
+
+spring:
+  application:
+    name: livebid-file
+  config:
+    import: classpath:livebid-shared.yml
+
+livebid:
+  upload:
+    # 上传文件落盘根目录（相对工作目录或绝对路径；生产注入 UPLOAD_DIR 指向持久化挂载卷）。
+    # 经 /uploads/** 映射为公开静态访问（见 UploadConfig），上传接口返回的 url 即该路径。
+    dir: ${UPLOAD_DIR:uploads}

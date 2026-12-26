@@ -6,8 +6,10 @@ import com.chaos.livebid.api.RankDiff;
 import com.chaos.livebid.api.RoomEvent;
 import com.chaos.livebid.api.RoomEventPublisher;
 import com.chaos.livebid.auction.api.AuctionResultCode;
+import com.chaos.livebid.auction.config.AuctionRuleProperties;
 import com.chaos.livebid.auction.dto.BidRequest;
 import com.chaos.livebid.auction.dto.BidResultVO;
+import com.chaos.livebid.auction.dto.GoodsLiveVO;
 import com.chaos.livebid.auction.entity.AuctionGoods;
 import com.chaos.livebid.auction.entity.BidRecord;
 import com.chaos.livebid.auction.entity.BidRejectReason;
@@ -17,6 +19,7 @@ import com.chaos.livebid.auction.redis.BidHotStateStore;
 import com.chaos.livebid.auction.redis.BidIdempotencyGuard;
 import com.chaos.livebid.auction.redis.BidOutcome;
 import com.chaos.livebid.auction.redis.BidRedisKeys;
+import com.chaos.livebid.auction.redis.GoodsHotSnapshot;
 import com.chaos.livebid.auction.service.BidRankService;
 import com.chaos.livebid.auction.service.BidService;
 import com.chaos.livebid.auction.util.MoneyUtils;
@@ -27,9 +30,9 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 
 /**
  * 出价编排实现（b2~b6）。
@@ -41,10 +44,11 @@ import java.time.ZoneId;
  * 3. 元转分，进 Redis 边界（见 MoneyUtils）。
  * 4. 幂等第一道防线（快）：SETNX 标记 requestId，命中重复即秒拒——<b>必须在 FCALL 之前</b>，
  *    否则重复请求会先把价格/次数错误推进，再被拦下就已脏了热态。
- * 5. 一次 FCALL 原子完成"竞拍中?→未过期?→加价够?→推进热态→必要时顺延"。并发出价在 Redis 单线程内
+ * 5. 一次 FCALL 原子完成"竞拍中?→未过期?→加价够?→推进热态并重置结束时刻（2-1 新规则）"。并发出价在 Redis 单线程内
  *    串行化，不会双写最高价——这是整个竞拍系统正确性的基石，比"读改写+乐观锁重试"少两次往返。
- *    顺延（b6）也在同一个原子操作里完成：先判过期、再判加价、最后才顺延，
- *    顺序反了会让已结束的拍品被迟到的出价"复活"。
+ *    重置在同一个原子操作里完成：先判过期、再判加价、最后才重置，顺序反了会让已结束的拍品
+ *    被迟到的出价"复活"；每手有效出价把结束时刻重置为 now + 静默窗口 + 确认窗口（默认 10s），
+ *    原防绝杀顺延（b6）已整体取消。
  * 6. 被拒（40905/40906/40907）→ 也落一条 status=0 的流水，写明 reject_reason（b4）。它是分析数据、
  *    非权威数据，写失败只告警、绝不影响「拒绝」这个结论；403/404/40908 不落库（理由见 recordRejected）。
  * 7. 被接受 → 立即写有效流水。bid_record 是"绝不能丢"的真相源：Redis 挂了按它重放重建热态，
@@ -93,6 +97,8 @@ public class BidServiceImpl implements BidService {
     private final BidRecordMapper bidRecordMapper;
     private final BidRankService bidRankService;
     private final RoomEventPublisher roomEventPublisher;
+    private final AuctionRuleProperties ruleProperties;
+    private final Clock clock;
 
     public BidServiceImpl(AuctionGoodsMapper auctionGoodsMapper,
                           CurrentUserApi currentUserApi,
@@ -100,7 +106,9 @@ public class BidServiceImpl implements BidService {
                           BidHotStateStore bidHotStateStore,
                           BidRecordMapper bidRecordMapper,
                           BidRankService bidRankService,
-                          RoomEventPublisher roomEventPublisher) {
+                          RoomEventPublisher roomEventPublisher,
+                          AuctionRuleProperties ruleProperties,
+                          Clock clock) {
         this.auctionGoodsMapper = auctionGoodsMapper;
         this.currentUserApi = currentUserApi;
         this.bidIdempotencyGuard = bidIdempotencyGuard;
@@ -108,6 +116,8 @@ public class BidServiceImpl implements BidService {
         this.bidRecordMapper = bidRecordMapper;
         this.bidRankService = bidRankService;
         this.roomEventPublisher = roomEventPublisher;
+        this.ruleProperties = ruleProperties;
+        this.clock = clock;
     }
 
     @Override
@@ -129,7 +139,8 @@ public class BidServiceImpl implements BidService {
         }
 
         long bidFen = MoneyUtils.toFen(request.getBidPrice());
-        long nowMillis = System.currentTimeMillis();
+        // 3-1 时钟对齐：判定时刻取自统一 Clock（与落锤同一来源，不再直接读系统时钟）
+        long nowMillis = clock.millis();
 
         // 幂等第一道防线（快）：SETNX 秒拒重复 requestId，必须在 FCALL 推进热态之前——
         // 否则重复请求会先把价格/次数错误抬高，再被 DB 唯一键拦下时热态已脏。
@@ -180,6 +191,52 @@ public class BidServiceImpl implements BidService {
 
         return new BidResultVO(MoneyUtils.toYuan(outcome.newPriceFen()), (int) outcome.count(),
                 toLocalDateTime(outcome.endMillis()));
+    }
+
+    /**
+     * 竞拍热态快照（2-1）：中途进房/刷新者的对齐入口。
+     * <p>
+     * 【为什么只读 Redis 不查 DB】
+     * 商品列表已经给了冷快照（状态、起拍价、加价幅度）；本接口只回答"现在竞拍跑到哪了"：
+     * 当前价、领先者、真实结束时刻与阶段。热态键不在（未开拍/已落锤/热态丢失）就明确回 running=false，
+     * 由前端按列表里的 status 展示静态信息 —— 在这里回查 DB 去区分三种不在的情形，
+     * 只是把冷数据再复制一遍。
+     * <p>
+     * 【phase 判定与 Lua 的分工】
+     * 规则参数（quietMillis/confirmMillis）在开拍时随热态播种，
+     * 热态在则用它手里的真实参数（与 endMillis 同一来源），热态不在则回退到平台当前配置。
+     * 确认期开始的判定：now >= endMillis - confirmMillis（即最后一手已过静默窗口）。
+     */
+    @Override
+    public GoodsLiveVO live(Long goodsId) {
+        if (goodsId == null) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST, "goodsId 不能为空");
+        }
+        // 3-1 时钟对齐：phase 判定与快照下发的 serverTimeMillis 取同一时刻——
+        // 前端拿它校准本机时钟偏移，确保本地推算的确认期与这里判定的基准一致。
+        long nowMillis = clock.millis();
+        GoodsHotSnapshot snapshot = bidHotStateStore.snapshot(goodsId);
+        if (snapshot == null) {
+            return new GoodsLiveVO(false, null, null, null, null, null,
+                    ruleProperties.quietMillis(), ruleProperties.confirmMillis(), nowMillis);
+        }
+        String phase;
+        if (snapshot.topUserId() == null) {
+            phase = GoodsLiveVO.PHASE_WAITING_FIRST_BID;
+        } else if (nowMillis >= snapshot.endMillis() - snapshot.confirmMillis()) {
+            phase = GoodsLiveVO.PHASE_CLOSING;
+        } else {
+            phase = GoodsLiveVO.PHASE_QUIET;
+        }
+        return new GoodsLiveVO(true,
+                MoneyUtils.toYuan(snapshot.priceFen()),
+                snapshot.count(),
+                snapshot.endMillis(),
+                snapshot.topUserId(),
+                phase,
+                snapshot.quietMillis(),
+                snapshot.confirmMillis(),
+                nowMillis);
     }
 
     /**
@@ -326,11 +383,11 @@ public class BidServiceImpl implements BidService {
         return MoneyUtils.toYuan(outcome.currentPriceFen());
     }
 
-    /** epoch 毫秒 → LocalDateTime（可空）。时区假设同 BidRecordMapper.xml：应用与 DB 同为 Asia/Shanghai。 */
-    private static LocalDateTime toLocalDateTime(Long epochMillis) {
+    /** epoch 毫秒 → LocalDateTime（可空）。时区取自统一 Clock（Asia/Shanghai），与 DB 的 serverTimezone 一致。 */
+    private LocalDateTime toLocalDateTime(Long epochMillis) {
         if (epochMillis == null) {
             return null;
         }
-        return LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), ZoneId.systemDefault());
+        return LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), clock.getZone());
     }
 }

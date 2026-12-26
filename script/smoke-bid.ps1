@@ -86,8 +86,8 @@ $r = Invoke-Case POST "$root/rooms" @{ roomTitle = '出价冒烟直播间' } $An
 $roomCode = $r.Json.data
 if (-not $roomCode) { throw '建房失败，无法继续' }
 $roomId = (Invoke-Case GET "$root/rooms/$roomCode" $null $null).Json.data.roomId
-$g1 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '出价冒烟拍品1'; startPrice = 100.00; stepPrice = 10.00; durationSeconds = 300 } $Anchor.Token).Json.data
-$g2 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '出价冒烟拍品2'; startPrice = 200.00; stepPrice = 20.00; durationSeconds = 300 } $Anchor.Token).Json.data
+$g1 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '出价冒烟拍品1'; startPrice = 100.00; stepPrice = 10.00 } $Anchor.Token).Json.data
+$g2 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '出价冒烟拍品2'; startPrice = 200.00; stepPrice = 20.00 } $Anchor.Token).Json.data
 if (-not $g1 -or -not $g2) { throw '挂拍品失败，无法继续' }
 Invoke-Case POST "$root/rooms/$roomCode/start" $null $Anchor.Token | Out-Null
 $r = Invoke-Case POST "$root/goods/$g1/start" $null $Anchor.Token
@@ -124,14 +124,17 @@ Report '对未开拍拍品 g2 出价被拒 40905' ($r.Status -eq 409 -and $r.Jso
 $r = Bid $AudA.Token 99999999 210
 Report '对不存在拍品出价返回 404/40401' ($r.Status -eq 404 -and $r.Json.code -eq 40401) "HTTP=$($r.Status) code=$($r.Json.code)"
 
-# ---- 5 已过期 40906：另建房间 + duration=1 的拍品，开拍后等它过期 -----------
+# ---- 5 已过期 40906：另建房间 + 拍品，白盒把 endMillis 改到过去 -----------
+# 新规则不再有 durationSeconds（开拍即 30s 首手窗口）；白盒改热态 endMillis 造"已过期"，
+# 无论落锤扫描是否已先冻结，迟到出价都回 40906（热态过期→Lua ENDED / 已落锤→按 DB 状态翻译）。
 $r = Invoke-Case POST "$root/rooms" @{ roomTitle = '出价过期冒烟房间' } $Anchor.Token
 $roomCode2 = $r.Json.data
 $roomId2 = (Invoke-Case GET "$root/rooms/$roomCode2" $null $null).Json.data.roomId
-$g3 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId2; goodsName = '过期冒烟拍品'; startPrice = 50.00; stepPrice = 5.00; durationSeconds = 1 } $Anchor.Token).Json.data
+$g3 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId2; goodsName = '过期冒烟拍品'; startPrice = 50.00; stepPrice = 5.00 } $Anchor.Token).Json.data
 Invoke-Case POST "$root/rooms/$roomCode2/start" $null $Anchor.Token | Out-Null
 Invoke-Case POST "$root/goods/$g3/start" $null $Anchor.Token | Out-Null
-Start-Sleep -Seconds 2
+$g3Past = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() - 1000
+& docker exec my-redis redis-cli HSET "bid:goods:$g3" endMillis $g3Past 2>$null | Out-Null
 $r = Bid $AudA.Token $g3 55
 Report '对已过期拍品出价被拒 40906' ($r.Status -eq 409 -and $r.Json.code -eq 40906) "HTTP=$($r.Status) code=$($r.Json.code) msg=$($r.Json.msg)"
 

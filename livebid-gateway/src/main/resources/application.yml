@@ -1,0 +1,41 @@
+# API 网关（端口 8080）—— 统一入口、JWT 鉴权、路由转发
+# ★ 网关是 WebFlux 栈，不引入 livebid-shared.yml（那份配置面向 Servlet 业务服务）。
+server:
+  port: 8080
+
+spring:
+  application:
+    name: livebid-gateway
+  cloud:
+    nacos:
+      discovery:
+        # 服务发现：按 lb://livebid-xxx 从 Nacos 拉取实例列表
+        server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+
+# 与业务服务同一份 JWT 配置语义（验签密钥必须与 livebid-user 签发端一致）
+jwt:
+  secret: ${JWT_SECRET}
+  access-token-ttl: 2h
+
+livebid:
+  log:
+    error-file: logs/livebid-gateway-error.log
+
+logging:
+  level:
+    root: info
+    com.chaos.livebid: debug
+  file:
+    # logback-spring.xml 的 <springProperty source="logging.file.name"> 读取这里
+    name: logs/livebid-gateway.log
+
+management:
+  endpoints:
+    web:
+      exposure:
+        # 只暴露 health 与 metrics（env/heapdump 会泄漏凭证与堆内存）
+        include: health,metrics
+  endpoint:
+    health:
+      # smoke-auth 断言：/actuator/health 匿名可访问，/actuator/metrics 需运营角色令牌
+      show-details: always

@@ -30,19 +30,20 @@ public interface LiveRoomMapper {
     LiveRoom selectByRoomCode(@Param("roomCode") String roomCode);
 
     /**
-     * 主播开播：0未开播 → 1直播中，写 start_time。
+     * 主播开播：0未开播 → 1直播中，写 start_time 与自建流地址 stream_url（2-3）。
      * <p>
      * 归属（anchor_id）与状态（status=0）都写在 WHERE 里而非 service 先查后判：
      * 两个并发开播请求只有一个能命中行，另一个 rows=0 走归因 ——
      * 判定与动作同处一个行锁临界区，天然免竞态（与 goods 的守卫同款）。
      */
-    int startByAnchor(@Param("roomCode") String roomCode, @Param("anchorId") Long anchorId);
+    int startByAnchor(@Param("roomCode") String roomCode, @Param("anchorId") Long anchorId,
+                      @Param("streamUrl") String streamUrl);
 
-    /** 主播下播自己的房间：1直播中 → 2已结束，写 end_time */
+    /** 主播下播自己的房间：1直播中 → 2已结束，写 end_time 并清空 stream_url（流随下播消失） */
     int stopByAnchor(@Param("roomCode") String roomCode, @Param("anchorId") Long anchorId);
 
     /**
-     * 运营强制下播：不限归属，只认状态。
+     * 运营强制下播：不限归属，只认状态，同样清空 stream_url。
      * <p>
      * 与 stopByAnchor 拆成两个显式方法而不是 anchorId 传 null 兼职表达"任意"：
      * null 误传会让普通商家把别人的直播下播掉，失败方向必须是多拦而非漏放
@@ -94,4 +95,19 @@ public interface LiveRoomMapper {
      * 不带 status=1 守卫：下播不会清这一列，落锤顺手清掉更干净。
      */
     int clearCurrentGoods(@Param("roomId") Long roomId, @Param("goodsId") Long goodsId);
+
+    /**
+     * 按内部主键查对外房间号（RoomQueryApi.findRoomCodeById 的落地，3-3 平台同步用）。
+     * 主键点查命中 0 或 1 行，查不到返回 null。
+     */
+    String selectRoomCodeById(@Param("roomId") Long roomId);
+
+    /**
+     * 平台进房事件累加累计观看人次（3-3 入站联动：RoomViewerEventListener 调用）。
+     * <p>
+     * 用 SQL 自增而不是"查出来 +1 再写回"：并发两个进房回调同时读到同一个旧值会丢一次计数。
+     * 不带 status 守卫：按 roomCode 命中即加，房间不存在时命中 0 行，由调用方决定是否记日志。
+     * update_time 由 DDL 的 ON UPDATE 自动刷新。
+     */
+    int incrementTotalViewCountByRoomCode(@Param("roomCode") String roomCode);
 }

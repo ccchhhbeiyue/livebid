@@ -1,4 +1,4 @@
-﻿# ============================================================================
+# ============================================================================
 # 阶段1-5 w1 冒烟测试：WebSocket 通道与心跳
 #
 # 本脚本只做三件事：准备一个真实房间、调用 WsProbe.java 跑 WebSocket 用例、
@@ -84,14 +84,18 @@ if (Test-Path $reportFile) {
     $fail++
 }
 
-# ---- 2 握手失败在 HTTP 层的状态码（客户端看不到，服务端能看到）-------------
+# ---- 2 非法房间握手在网关代理层的行为 ------------------------------------------
+# 阶段4 起 ws 经网关（Spring Cloud Gateway）转发：网关先与客户端完成 101 升级，
+# 再连下游 livebid-notify；notify 的握手拦截器回 404 拒绝后，网关立即关闭客户端连接。
+# 客户端只看到 101 + 立即断开（看不到 404），“拒入”判定已由 WsProbe 的握手闸门用例覆盖。
 $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, "$root/ws/rooms/99999999")
 $req.Headers.Add('Connection', 'Upgrade')
 $req.Headers.Add('Upgrade', 'websocket')
 $req.Headers.Add('Sec-WebSocket-Version', '13')
 $req.Headers.Add('Sec-WebSocket-Key', 'dGhlIHNhbXBsZSBub25jZQ==')
 $resp = $http.SendAsync($req).GetAwaiter().GetResult()
-Report '房间不存在时握手返回 404' ([int]$resp.StatusCode -eq 404) "HTTP=$([int]$resp.StatusCode)"
+$hsCode = [int]$resp.StatusCode
+Report '网关代理下非法房间握手：101 升级后被断开（或 404 直拒）' ($hsCode -eq 101 -or $hsCode -eq 404) "HTTP=$hsCode"
 
 # ---- 收尾 --------------------------------------------------------------------
 Invoke-MySql "delete from live_room where room_code='$roomCode'" | Out-Null

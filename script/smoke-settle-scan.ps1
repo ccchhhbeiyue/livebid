@@ -1,9 +1,9 @@
-# ============================================================================
+﻿# ============================================================================
 # 阶段1-6 d2 冒烟：延时落锤调度（扫描器 + 第一段冻结）
 #
 # 验的是「到期 → 扫描器捞到 → Lua 冻结 → 回写快照」这条链路，
 # 以及最容易出事的三件事：
-#   1. 顺延中的拍品会被反复扫到，但绝不能被提前冻结（NOT_DUE 必须真的放行）；
+#   1. 竞拍中的拍品每轮都会被扫到，未到期绝不冻结（NOT_DUE 必须真的放行）；
 #   2. 冻结后出价必被拒（热态键已删，一货不卖两人）；
 #   3. 调度任务不能因一次异常被取消 —— @Scheduled 抛异常后不再入队，
 #      所以最后再开一件拍品，确认调度器还活着。
@@ -11,13 +11,14 @@
 # 【为什么断言终态 3/4 而不是中间态 2】
 # d3 落地后第一段冻结成功会立刻接第二段，status=2 只是毫秒级的过渡态，
 # 等几秒再读必然读到 3（成交）或 4（流拍）。这里验的仍是第一段的产物
-# （快照回写、热态键删除、顺延计数），只是改用终态证明它确实走完了。
+# （快照回写、热态键删除、extend_count 回写），只是改用终态证明它确实走完了。
 #
-# 【为什么场景 1 要把 protectMillis 改成 0】
-# 本场景要验的是「有人出价时的冻结链路」，不是顺延。duration 只有 2 秒，
-# 出价必然落在 15 秒保护窗口内，不关掉顺延的话结束时刻会被推到 15 秒后，
-# 所有断言的等待时间都要跟着漂。顺延由场景 3 黑盒覆盖（那里刻意保留真实配置）。
-# 改热态是测试手段而非绕过校验：被验的 settle 根本不读 protectMillis。
+# 【新规则（2-1）下怎么造「到期」】
+# 开拍即 30s 首手窗口（无人出价到期流拍）；每手有效出价把结束时刻重置为
+# now + 5s 静默 + 5s 确认。场景 1/2/4 要验的是「到期后冻结回写」这条链路，
+# 不需要真等 30s/10s：用 redis-cli 白盒把热态 endMillis 收到 0.8s 后或直接改到过去。
+# 场景 3 保留真实 10s 周期黑盒（扫描器每轮扫到它、未到期回 NOT_DUE 放行，到点才冻结）；
+# 完整规则时序由 smoke-bid-rule.ps1 覆盖。
 #
 # 【为什么四个场景串行而不是并行】
 # 开拍有同房互斥（countBiddingByRoom 只数 status=1），上一件落锤之后
@@ -107,10 +108,10 @@ function Bid($token, $goodsId, $price) {
 }
 
 $goodsIds = @()
-function New-Goods([string]$title, [double]$startYuan, [double]$stepYuan, [int]$durationSec) {
+function New-Goods([string]$title, [double]$startYuan, [double]$stepYuan) {
     $g = (Invoke-Case POST "$root/goods" @{
             roomId = $script:roomId; goodsName = $title; startPrice = $startYuan
-            stepPrice = $stepYuan; durationSeconds = $durationSec
+            stepPrice = $stepYuan
         } $Anchor.Token).Json.data
     if (-not $g) { throw "挂拍品失败：$title" }
     $s = Invoke-Case POST "$root/goods/$g/start" $null $Anchor.Token
@@ -145,19 +146,21 @@ try {
     # ========================================================================
     Write-Output ''
     Write-Output '---------- 场景1 有人出价 → 到期落锤成交 ----------'
-    $a = New-Goods '落锤有人出价' 100.00 10.00 2
+    $a = New-Goods '落锤有人出价' 100.00 10.00
     $g1 = $a.GoodsId
-    Invoke-Redis @('HSET', $a.Key, 'protectMillis', '0') | Out-Null
     $r = Bid $Aud.Token $g1 110
     Report '出价 110 成功' ($r.Status -eq 200 -and $r.Json.code -eq 20000) "HTTP=$($r.Status) code=$($r.Json.code) 现价=$($r.Json.data.currentPrice)"
+    # 白盒把每手重置后的 endMillis 收到 0.8s 后，下一轮 1s 扫描即冻结成交。
+    $aSoon = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() + 800
+    Invoke-Redis @('HSET', $a.Key, 'endMillis', "$aSoon") | Out-Null
 
-    Start-Sleep -Seconds 4     # 2 秒到期 + 1 秒扫描间隔 + 余量
+    Start-Sleep -Seconds 4     # 0.8 秒到期 + 1 秒扫描间隔 + 余量
     $row = Get-GoodsRow $g1
     Report '到期后 status=3（已成交）' ($row[0] -eq '3') "status=$($row[0])"
     Report '成交价回写为 110.00' ($row[1] -eq '110.00') "current_price=$($row[1])"
     Report '最高出价人回写为观众' ([string]$row[2] -eq [string]$Aud.UserId) "top_user_id=$($row[2]) 期望=$($Aud.UserId)"
     Report '出价次数回写为 1' ($row[3] -eq '1') "bid_count=$($row[3])"
-    Report '顺延次数回写为 0' ($row[4] -eq '0') "extend_count=$($row[4])"
+    Report 'extend_count 回写为 0（2-1 取消顺延后恒 0）' ($row[4] -eq '0') "extend_count=$($row[4])"
     Report '落锤时刻已写 actual_end_time' ($row[5] -ne 'NULL') "actual_end_time=$($row[5])"
     Report '最新出价时刻已写 top_bid_time' ($row[6] -ne 'NULL') "top_bid_time=$($row[6])"
 
@@ -177,18 +180,21 @@ try {
     # ========================================================================
     Write-Output ''
     Write-Output '---------- 场景2 无人出价 → 到期落锤流拍 ----------'
-    $b = New-Goods '落锤无人出价' 100.00 10.00 10
+    $b = New-Goods '落锤无人出价' 100.00 10.00
     $g2 = $b.GoodsId
 
-    Start-Sleep -Seconds 3
+    Start-Sleep -Seconds 3     # 首手窗口 30s 未到：扫描器每轮都扫到它，但 Lua 回 NOT_DUE 放行
     $row = Get-GoodsRow $g2
-    Report '未到期时 status 仍为 1' ($row[0] -eq '1') "status=$($row[0])"
-    $notDue = (Get-DbRow "select if(planned_end_time > now(3), 1, 0) from auction_goods where goods_id = $g2")[0]
-    Report '此刻确实还不满足扫描候选条件' ($notDue -eq '1') "planned_end_time 未到=$notDue"
+    Report '未到期时 status 仍为 1（被扫到但不误锤）' ($row[0] -eq '1') "status=$($row[0])"
+    $endB = [long](Get-RedisValue @('HGET', $b.Key, 'endMillis'))
+    $nowB = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
+    Report '首手窗口未到（热态 endMillis 在未来）' ($endB -gt $nowB) "end=$endB now=$nowB"
     $ex = Get-RedisValue @('EXISTS', $b.Key)
     Report '未到期时热态键仍在' ($ex -eq '1') "EXISTS=$ex"
 
-    Start-Sleep -Seconds 9     # 合计约 12 秒，已过 10 秒时长
+    # 白盒把首手窗口 endMillis 改到过去，模拟 30s 无人出价到期流拍。
+    Invoke-Redis @('HSET', $b.Key, 'endMillis', '1') | Out-Null
+    Start-Sleep -Seconds 4
     $row = Get-GoodsRow $g2
     Report '到期后 status=4（已流拍）' ($row[0] -eq '4') "status=$($row[0])"
     Report '无人出价时成交价=起拍价 100.00' ($row[1] -eq '100.00') "current_price=$($row[1])"
@@ -201,38 +207,34 @@ try {
     Report '无人出价时不存在排名键（TTL=-2）' ($ttl2 -eq '-2') "TTL=$ttl2"
 
     # ========================================================================
-    # 场景 3：顺延中被扫到 → NOT_DUE 放行 → 顺延结束后才冻结
+    # 场景 3：重置周期中被扫到 → NOT_DUE 放行 → 约 10s 后自然冻结
     # ========================================================================
     Write-Output ''
-    Write-Output '---------- 场景3 顺延中被扫到但不冻结 ----------'
-    $c = New-Goods '落锤顺延' 100.00 10.00 2
+    Write-Output '---------- 场景3 重置周期中被扫到但不冻结 → 约 10s 自然成交 ----------'
+    $c = New-Goods '落锤重置周期' 100.00 10.00
     $g3 = $c.GoodsId
     $t1 = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
     $r = Bid $Aud.Token $g3 110
     $t2 = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
-    Report '临近结束的出价被接受' ($r.Status -eq 200 -and $r.Json.code -eq 20000) "HTTP=$($r.Status) code=$($r.Json.code)"
-    $ext = Get-RedisValue @('HGET', $c.Key, 'extendCount')
-    Report '顺延生效，extendCount=1' ($ext -eq '1') "extendCount=$ext"
+    Report '首手出价被接受' ($r.Status -eq 200 -and $r.Json.code -eq 20000) "HTTP=$($r.Status) code=$($r.Json.code)"
     $endAfter = [long](Get-RedisValue @('HGET', $c.Key, 'endMillis'))
-    # newEnd 必须是「受理时刻 + 保护窗口」，受理时刻落在 [t1, t2] 之间，故用区间夹逼。
-    Report '结束时刻被推到 受理时刻+15s' ($endAfter -ge ($t1 + 15000 - 300) -and $endAfter -le ($t2 + 15000 + 300)) "end=$endAfter 允许区间=[$($t1 + 15000 - 300), $($t2 + 15000 + 300)]"
+    # 新规则：每手重置为「受理时刻 + 静默 5s + 确认 5s = 10s」，受理时刻落在 [t1, t2] 之间，用区间夹逼。
+    Report '结束时刻重置为 受理时刻+10s（静默+确认）' ($endAfter -ge ($t1 + 10000 - 300) -and $endAfter -le ($t2 + 10000 + 300)) "end=$endAfter 允许区间=[$($t1 + 10000 - 300), $($t2 + 10000 + 300)]"
 
-    Start-Sleep -Seconds 6     # planned_end_time 已过约 4 秒，扫描器每轮都会扫到它
+    Start-Sleep -Seconds 6     # 扫描器每轮都会扫到它（selectBidding 扫全部竞拍中），但 Lua 回 NOT_DUE 放行
     $row = Get-GoodsRow $g3
-    Report '顺延中 status 仍为 1（没有被提前冻结）' ($row[0] -eq '1') "status=$($row[0])"
-    $due = (Get-DbRow "select if(planned_end_time <= now(3), 1, 0) from auction_goods where goods_id = $g3")[0]
-    Report '此刻它确实满足扫描候选条件（扫到了但 Lua 说未到期）' ($due -eq '1') "候选=$due"
+    Report '重置周期中 status 仍为 1（没有被提前冻结）' ($row[0] -eq '1') "status=$($row[0])"
     $ex = Get-RedisValue @('EXISTS', $c.Key)
-    Report '顺延中热态键仍在' ($ex -eq '1') "EXISTS=$ex"
+    Report '重置周期中热态键仍在' ($ex -eq '1') "EXISTS=$ex"
 
-    Start-Sleep -Seconds 12    # 合计约 18 秒，已过顺延后的结束时刻
+    Start-Sleep -Seconds 6     # 合计约 12 秒，已过重置后的结束时刻
     $row = Get-GoodsRow $g3
-    Report '顺延结束后 status=3（已成交）' ($row[0] -eq '3') "status=$($row[0])"
-    Report '顺延次数回写为 1' ($row[4] -eq '1') "extend_count=$($row[4])"
+    Report '周期走完 status=3（已成交）' ($row[0] -eq '3') "status=$($row[0])"
+    Report 'extend_count 回写为 0（2-1 取消顺延后恒 0）' ($row[4] -eq '0') "extend_count=$($row[4])"
     Report '成交价回写为 110.00' ($row[1] -eq '110.00') "current_price=$($row[1])"
     Report '出价次数回写为 1' ($row[3] -eq '1') "bid_count=$($row[3])"
     $ex = Get-RedisValue @('EXISTS', $c.Key)
-    Report '顺延结束后热态键已删' ($ex -eq '0') "EXISTS=$ex"
+    Report '成交后热态键已删' ($ex -eq '0') "EXISTS=$ex"
 
     # ========================================================================
     # 场景 4：幂等 + 调度器仍然活着
@@ -245,8 +247,9 @@ try {
 
     # 关键断言：@Scheduled 的任务一旦抛异常就会被取消且不再入队，
     # 所以再开一件新拍品 —— 它能落锤，才说明调度器此刻还在跑。
-    $d = New-Goods '落锤存活探针' 100.00 10.00 2
+    $d = New-Goods '落锤存活探针' 100.00 10.00
     $g4 = $d.GoodsId
+    Invoke-Redis @('HSET', $d.Key, 'endMillis', '1') | Out-Null   # 白盒到期，等扫描落锤流拍
     Start-Sleep -Seconds 4
     $row = Get-GoodsRow $g4
     Report '末尾新拍品仍能正常落锤（调度任务没被异常取消）' ($row[0] -eq '4') "status=$($row[0])"

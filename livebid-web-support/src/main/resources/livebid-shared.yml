@@ -1,0 +1,165 @@
+# ===========================================================================
+# livebid 共享配置（livebid-web-support 资源）
+# ===========================================================================
+# 各业务服务在自己的 application.yml 里通过：
+#     spring.config.import: classpath:livebid-shared.yml
+# 引入本文件。spring.config.import 的优先级低于引入方自身 yml ——
+# server.port、spring.application.name、业务专属段（auction.* / livebid.order.* 等）
+# 写在各服务自己的 yml 里，同键时以服务 yml 为准。
+#
+# 网关（livebid-gateway）是 WebFlux 栈且不连 DB/Redis，不引入本文件（独立配置）。
+#
+# 说明：本文件包含 datasource / redis / mybatis 段，是给「有对应依赖的服务」用的；
+# 没有 JDBC 或 Redis 依赖的服务（如 notify/platform/file）不会因这段配置而发起连接
+# —— Spring Boot 的自动配置按 classpath 条件生效，配置项本身不会激活任何 Bean。
+# ===========================================================================
+
+# 服务端容器：监听队列从默认 100 调大到 2048，给突发建连留排队余量（各 MVC 服务的 Tomcat 生效）
+server:
+  tomcat:
+    accept-count: 2048
+
+spring:
+  # 账密全部来自环境变量 DB_USERNAME / DB_PASSWORD，代码仓不存任何凭证。
+  # 无 DB 依赖的服务不会因为这段配置启动 DataSource（DataSourceAutoConfiguration 条件不满足）。
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/${DB_NAME:live_bid}?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+    hikari:
+      pool-name: LiveBidHikariPool
+      # 拆成多服务后每个 DB 服务各自持池：4 个 DB 服务 × 20 = 80 < MySQL 默认 max_connections=151。
+      maximum-pool-size: 20
+      minimum-idle: 5
+      connection-timeout: 3000
+
+  # 媒体上传的 multipart 解析上限（livebid-file 使用；全局 50MB 容纳拍品视频，整请求 55MB）。
+  servlet:
+    multipart:
+      max-file-size: 50MB
+      max-request-size: 55MB
+
+  data:
+    redis:
+      # Boot 3.x 起是 spring.data.redis.*（老教程的 spring.redis 静默不生效）
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      database: 0
+      timeout: 2000ms
+      lettuce:
+        pool:
+          max-active: 32
+          max-idle: 16
+          min-idle: 4
+          max-wait: 1000ms
+
+  cloud:
+    nacos:
+      discovery:
+        # 服务注册与发现（容器 my-nacos 的 HTTP API 端口 8848）
+        server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+
+# ---------------------------------------------------------------------------
+# 日志：级别只有唯一真相源（本段 / 服务 yml），logback-spring.xml 不写 <logger>
+# ---------------------------------------------------------------------------
+logging:
+  level:
+    root: info
+    com.chaos.livebid: debug
+    # 常驻扫描 SQL 压制（每轮都查、无到期时毫无信息量，裸 DEBUG 下一天可刷几十 MB 噪音）：
+    #   auction 落锤调度器每 1s 的 selectBidding / selectSettling
+    com.chaos.livebid.auction.mapper.AuctionGoodsMapper.selectBidding: warn
+    com.chaos.livebid.auction.mapper.AuctionGoodsMapper.selectSettling: warn
+    #   order 超时关单扫描每 5s 的 selectExpired
+    com.chaos.livebid.order.mapper.AuctionOrderMapper.selectExpired: warn
+    # Spring 处理完异常后重复 WARN 的 "Resolved [...]" 行（同一次失败的冗长副本）
+    org.springframework.web.servlet.mvc.method.annotation.ExceptionHandlerExceptionResolver: error
+  file:
+    # 日志文件按服务名隔离：logs/livebid-user.log、logs/livebid-room.log ...
+    # logback-spring.xml 的 <springProperty source="logging.file.name"> 读取这里（不硬编码）
+    name: logs/${spring.application.name}.log
+
+# ---------------------------------------------------------------------------
+# 平台级公共配置
+# ---------------------------------------------------------------------------
+livebid:
+  # 统一时钟源（ClockConfig）：所有「现在几点」都取自这里，时区必须与 JDBC serverTimezone=Asia/Shanghai 一致
+  time:
+    zone: Asia/Shanghai
+  log:
+    # ERROR 独立文件（logback-spring.xml 读取 livebid.log.error-file；按服务名隔离）
+    error-file: logs/${spring.application.name}-error.log
+  internal:
+    # 服务间 /internal/** 调用的共享令牌（Feign 拦截器带上，服务侧 InternalTokenFilter 校验）
+    token: ${INTERNAL_TOKEN:livebid-internal-token}
+  mq:
+    # RocketMQ NameServer 地址（room/auction 发平台同步事件，platform 消费）
+    name-server: ${ROCKETMQ_NAME_SERVER:127.0.0.1:9876}
+
+# ---------------------------------------------------------------------------
+# JWT（user 签发与网关验签共用同一份 jwt.* 配置语义）
+# ---------------------------------------------------------------------------
+jwt:
+  # 刻意不给缺省值：未设 JWT_SECRET 时由 JwtTokenProvider 构造器自检报出中文错误
+  secret: ${JWT_SECRET}
+  access-token-ttl: 2h
+
+# ---------------------------------------------------------------------------
+# actuator 运维端点：白名单只暴露 health 与 metrics（env/heapdump 会泄漏凭证与整堆内存）
+# ---------------------------------------------------------------------------
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics
+  endpoint:
+    health:
+      # 开发环境 always 方便诊断组件状态；prod 文档里覆盖成 never
+      show-details: always
+
+# ---------------------------------------------------------------------------
+# 接口文档 springdoc（实际承载体是 livebid-auction：网关把 /v3/api-docs 路由给它）
+# ---------------------------------------------------------------------------
+springdoc:
+  api-docs:
+    enabled: true
+  swagger-ui:
+    operations-sorter: alpha
+    tags-sorter: alpha
+    doc-expansion: none
+
+# ---------------------------------------------------------------------------
+# MyBatis（仅引了 mybatis-spring-boot-starter 的服务生效）
+# ---------------------------------------------------------------------------
+mybatis:
+  # classpath*: 的星号不可省：classpath: 只扫第一个资源根，其他 jar 里的 mapper XML 会被静默忽略
+  mapper-locations: classpath*:mapper/**/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
+    # Slf4jImpl：SQL 交给 slf4j，日志可按级别治理（StdOutImpl 绕过日志框架）
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+    call-setters-on-nulls: true
+
+# ===========================================================================
+# profile 专属配置（多文档 YAML）：--- 之后属于 prod 文档，必须放文件最末尾
+# ===========================================================================
+---
+spring:
+  config:
+    activate:
+      on-profile: prod
+
+# 生产环境关闭接口文档（两个开关都关，两条路径都 404）
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
+# 探活匿名可访问，生产不透出组件详情
+management:
+  endpoint:
+    health:
+      show-details: never

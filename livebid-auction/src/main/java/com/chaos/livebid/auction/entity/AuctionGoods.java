@@ -37,6 +37,9 @@ public class AuctionGoods {
 
     private String goodsImg;
 
+    /** 拍品视频地址（2-2 扩展）：站内相对地址 /uploads/yyyyMM/<uuid>.mp4|webm；null 表示无视频 */
+    private String goodsVideo;
+
     private String detail;
 
     /**
@@ -78,8 +81,8 @@ public class AuctionGoods {
     private Long topUserId;
 
     /**
-     * 最新有效出价时间。防绝杀（anti-sniping）的判定依据：
-     * 若 topBidTime 落在 plannedEndTime 前的最后一窗内，就把结束时间顺延。
+     * 最新有效出价时间（落锤时回写的快照）。
+     * 竞拍进行中权威值在 Redis 热态 topBidTimeMillis；本列只在落锤时写入。
      */
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss.SSS")
     private LocalDateTime topBidTime;
@@ -88,17 +91,12 @@ public class AuctionGoods {
     private Integer bidCount;
 
     /**
-     * 竞拍时长（秒）。
-     * 为什么存时长而不是直接存结束时间：创建拍品时结束时间还未可知，
-     * 它等于"主播点下开拍那一刻 + 时长"。时长是商家的业务意图，
-     * 时间点是一次具体执行的结果 —— 两者分开存，改时长不会弄乱已发生的历史。
-     */
-    private Integer durationSeconds;
-
-    /**
      * 计划开拍/结束时间：由开拍动作写入，之后永不修改。
-     * actual_* 才是真实发生的时刻。两套时间必须分开，因为结束时间会被顺延改掉——
-     * 只有一个字段就无法回答"是否按时结束""顺延了几秒"这类审计问题。
+     * <p>
+     * 【2-1 起 plannedEndTime 的语义】开拍时写入"首手窗口截止"= 开拍 + 30s
+     * （无人出价则到期流拍的时刻），不再来自商品自带的 duration_seconds（已删）。
+     * 有人出价后真实结束时刻由 Redis 热态 endMillis 表达（每手重置为 now + quiet + confirm），
+     * 本列不回写、退化为审计字段；actual_* 才是真实发生的时刻。
      * 审计字段的用途是事后归因，不是事后展示。
      */
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss.SSS")
@@ -113,7 +111,7 @@ public class AuctionGoods {
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss.SSS")
     private LocalDateTime actualEndTime;
 
-    /** 顺延次数，复盘"是否被恶意狙击"用 */
+    /** 顺延次数（1-6 遗留列）：2-1 取消防绝杀顺延后恒为 0，保留列与字段维持落库契约 */
     private Integer extendCount;
 
     /**

@@ -1,0 +1,189 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.chaos.livebid.order.mapper.AuctionOrderMapper">
+
+    <!--
+      列清单只在这里写一次，insert 与 select 共用。
+
+      insert 刻意不写 paid_time / ship_time / finish_time / close_reason：
+      订单生命周期的后段（支付、发货、关单）由 c/d 切片的状态机逐步填写，
+      建单时它们就是 NULL —— 显式写 NULL 不表达任何额外信息，只会让人误以为建单时"考虑过"它们。
+
+      create_time / update_time 不在 INSERT 列表里：交给列默认值 CURRENT_TIMESTAMP(3)
+      与 ON UPDATE。时钟权威只有 DB 一个，与落锤链路的约定一致。
+    -->
+    <sql id="baseColumns">
+        order_id, goods_id, room_id, buyer_id, seller_id, goods_name, deal_price,
+        status, final_bid_id, settle_time, pay_expire_time, paid_time, ship_time,
+        finish_time, close_reason, create_time, update_time
+    </sql>
+
+    <insert id="insert" parameterType="com.chaos.livebid.order.entity.AuctionOrder">
+        INSERT INTO auction_order (order_id, goods_id, room_id, buyer_id, seller_id,
+                                   goods_name, deal_price, status, final_bid_id,
+                                   settle_time, pay_expire_time)
+        VALUES (#{orderId}, #{goodsId}, #{roomId}, #{buyerId}, #{sellerId},
+                #{goodsName}, #{dealPrice}, #{status}, #{finalBidId},
+                #{settleTime}, #{payExpireTime})
+    </insert>
+
+    <select id="selectByGoodsId" resultType="com.chaos.livebid.order.entity.AuctionOrder">
+        SELECT
+        <include refid="baseColumns"/>
+        FROM auction_order
+        WHERE goods_id = #{goodsId}
+    </select>
+
+    <!--
+      "我的订单"的公共条件片段，countMine 与 selectPageMine 共用。
+      各写一份 WHERE 是分页最经典的一类 bug：改了筛选条件只改一条，
+      total 与 list 来自不同条件，前端显示"共 42 条"却只翻得出 30 条，且没有任何报错。
+
+      【role 分支用 <choose> 而不是 <if>】
+      两个视角必须二选一，不能出现"两个条件都没拼上、WHERE 变空"的状态。
+      <choose> 的 <otherwise> 兼底 buyer —— 即使 role 为 null（绕过 Controller 校验），
+      最坏结果是"当买家看自己的订单"，不越权。
+
+      【userId 为什么不在查询对象里】
+      查询对象是 URL 绑定对象，放进去就能被 ?userId= 注入。
+      它只能来自 service 的旁路参数（见 Mapper 接口注释），这是本接口的 IDOR 免疫方式。
+
+      索引：buyer 视角走 idx_buyer_status (buyer_id, status)，
+      seller 视角走 idx_seller_status (seller_id, status)，两列顺序与查询条件一致。
+    -->
+    <sql id="mineWhere">
+        <where>
+            <choose>
+                <when test="query.role == 'seller'">
+                    seller_id = #{userId}
+                </when>
+                <otherwise>
+                    buyer_id = #{userId}
+                </otherwise>
+            </choose>
+            <if test="query.status != null">
+                AND status = #{query.status}
+            </if>
+        </where>
+    </sql>
+
+    <!--
+      总数统计。不 SELECT 业务列，让 MySQL 有机会只扫二级索引而不回表。
+      参数是一个包装对象（query + userId 双双平级可取），
+      因为两个 @Param 在 MyBatis 里会被包成 ParamMap。
+    -->
+    <select id="countMine" resultType="long">
+        SELECT COUNT(*)
+        FROM auction_order
+        <include refid="mineWhere"/>
+    </select>
+
+    <!--
+      取"我的订单"一页。
+
+      【为什么 ORDER BY order_id 而不是 create_time】
+      三个理由：
+      1. 语义等价：order_id 是雪花 ID，高位就是生成时刻的毫秒时间戳，
+         按它降序 == 按创建时间降序；
+      2. 翻页稳定：create_time 是 DATETIME(3)，同一毫秒内可能多行，
+         而 order_id 是主键、天然唯一 —— 没有并列就没有"翻页时同一条出现两次、
+         另一条永远不出现"的经典问题（与拍品列表加 goods_id 做 tie-break 同一个思想，
+         这里主键本身已经承担了 tie-break）；
+      3. 扫描代价：status 等值筛选时，(buyer_id, status) 二级索引的叶子按主键有序，
+         ORDER BY order_id DESC 可反向扫索引、零 filesort；
+         不带 status 时会 filesort，但"我的订单"单用户数据量小（几十到几百条），代价可忽略；
+         真到热点用户订单过万，出路是游标分页（WHERE order_id < #{lastId}），
+         而不是给索引砌更多列。
+
+      【LIMIT #{query.offset}, #{query.pageSize}】
+      offset 在 Java 侧算好（PageQuery.getOffset），保持 SQL 可整段复制去 EXPLAIN。
+    -->
+    <select id="selectPageMine" resultType="com.chaos.livebid.order.entity.AuctionOrder">
+        SELECT
+        <include refid="baseColumns"/>
+        FROM auction_order
+        <include refid="mineWhere"/>
+        ORDER BY order_id DESC
+        LIMIT #{query.offset}, #{query.pageSize}
+    </select>
+
+    <!-- 订单详情：点查主键，带全全部列（订单表无大 TEXT 列，不需要窄/宽两套清单） -->
+    <select id="selectByOrderId" resultType="com.chaos.livebid.order.entity.AuctionOrder">
+        SELECT
+        <include refid="baseColumns"/>
+        FROM auction_order
+        WHERE order_id = #{orderId}
+    </select>
+
+    <!--
+      支付（1-7/d）：0 待支付 -> 1 已支付。
+
+      两条守卫全在 WHERE 里，判定与动作同处一个行锁临界区：
+        buyer_id 归属守卫——只有买家本人能付自己的单；
+        status=0 状态守卫——已取消/已关闭/已支付都命中 0 行。
+      命中 0 行不报错，由 service 点查归因（是非买家、已关闭、还是并发抢先）。
+
+      paid_time 用 NOW(3)：支付时刻的时钟权威仍是 DB 一个，与开拍/落锤一致。
+      update_time 走列的 ON UPDATE 自动维护，不手写。
+      刻意不在 WHERE 里判 pay_expire_time：关单扫描才是"关闭"的唯一权威，
+      理由见 Mapper 接口方法注释。
+    -->
+    <update id="markPaid">
+        UPDATE auction_order
+        SET status    = 1,
+            paid_time = NOW(3)
+        WHERE order_id = #{orderId}
+          AND buyer_id = #{buyerId}
+          AND status = 0
+    </update>
+
+    <!--
+      买家取消（1-7/d）：0 待支付 -> 4 买家取消，写 close_reason。
+      守卫与 markPaid 同款（buyer_id + status=0）：已支付的单取消命中 0 行 ——
+      钱已付，状态机不允许倒退。重复取消命中 0 行，由 service 归因为幂等成功。
+    -->
+    <update id="cancelByBuyer">
+        UPDATE auction_order
+        SET status       = 4,
+            close_reason = #{closeReason}
+        WHERE order_id = #{orderId}
+          AND buyer_id = #{buyerId}
+          AND status = 0
+    </update>
+
+    <!--
+      超时关单（1-7/d，调度器专用）：0 待支付 -> 5 超时关闭。
+
+      不带 buyer_id：关单是系统行为；归属由"扫描器只扫到期单"保证。
+      pay_expire_time 条件重复判断：从扫出到更新之间，这一行可能已不满足候选条件
+      （极端场景如运营手工延期）；再判一次的失败方向是命中 0 行而不是误关。
+      命中 0 行是并发下的正常结果（支付/取消/另一实例抢先），不报错。
+    -->
+    <update id="closeExpired">
+        UPDATE auction_order
+        SET status       = 5,
+            close_reason = #{closeReason}
+        WHERE order_id = #{orderId}
+          AND status = 0
+          AND pay_expire_time &lt;= NOW(3)
+    </update>
+
+    <!--
+      超时关单候选（1-7/d）：status=0 且已过支付截止时刻。
+
+      走 idx_status_expire (status, pay_expire_time)：等值 + 范围刚好两列。
+      ORDER BY pay_expire_time：最早过期的先关，与落锤候选同款语义。
+      LIMIT 必带：积压时不把全表待支付订单拖进内存。
+      时间比较用 DB 的 NOW(3)：偏差后果只是"晚一点关"，下一轮还扫得到，不漏。
+    -->
+    <select id="selectExpired" resultType="com.chaos.livebid.order.entity.AuctionOrder">
+        SELECT
+        <include refid="baseColumns"/>
+        FROM auction_order
+        WHERE status = 0
+          AND pay_expire_time &lt;= NOW(3)
+        ORDER BY pay_expire_time
+        LIMIT #{limit}
+    </select>
+
+</mapper>

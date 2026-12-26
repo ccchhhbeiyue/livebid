@@ -1,6 +1,7 @@
 package com.chaos.livebid.user.service.impl;
 
 import com.chaos.livebid.common.exception.BusinessException;
+import com.chaos.livebid.auth.token.JwtTokenProvider;
 import com.chaos.livebid.user.api.UserResultCode;
 import com.chaos.livebid.user.dto.LoginRequest;
 import com.chaos.livebid.user.dto.LoginResponse;
@@ -8,7 +9,6 @@ import com.chaos.livebid.user.dto.UserRegisterRequest;
 import com.chaos.livebid.user.entity.UserAccount;
 import com.chaos.livebid.user.mapper.UserAccountMapper;
 import com.chaos.livebid.user.service.UserAccountService;
-import com.chaos.livebid.user.token.JwtTokenProvider;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -113,7 +113,7 @@ public class UserAccountServiceImpl implements UserAccountService {
         }
 
         LoginResponse response = new LoginResponse();
-        response.setAccessToken(jwtTokenProvider.createAccessToken(account));
+        response.setAccessToken(jwtTokenProvider.createAccessToken(account.getUserId(), account.getRole()));
         response.setTokenType(BEARER);
         response.setExpiresInSeconds(jwtTokenProvider.ttlSeconds());
         response.setUserId(account.getUserId());

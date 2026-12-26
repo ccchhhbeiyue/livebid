@@ -77,7 +77,7 @@ public enum AuctionResultCode implements ResultCode {
 
     /**
      * 出价时本场已结束（b2）。两种来路：热态仍在但已过结束时刻（Lua 的 CODE_ENDED，
-     * 防绝杀顺延在 b6 于此收敛）；或拍品已落锤——结算中/已成交/已流拍（1-6 起由 service 翻译）。
+     * 包括首手窗口到期与重置周期走完）；或拍品已落锤——结算中/已成交/已流拍（1-6 起由 service 翻译）。
      */
     BID_ENDED(40906, "本场竞拍已结束，无法出价"),
 

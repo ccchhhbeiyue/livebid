@@ -14,6 +14,7 @@ import org.springframework.stereotype.Component;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.util.List;
 
 /**
@@ -55,10 +56,12 @@ public class BidFunctionLoader {
 
     private final StringRedisTemplate stringRedisTemplate;
     private final BidHotStateStore bidHotStateStore;
+    private final Clock clock;
 
-    public BidFunctionLoader(StringRedisTemplate stringRedisTemplate, BidHotStateStore bidHotStateStore) {
+    public BidFunctionLoader(StringRedisTemplate stringRedisTemplate, BidHotStateStore bidHotStateStore, Clock clock) {
         this.stringRedisTemplate = stringRedisTemplate;
         this.bidHotStateStore = bidHotStateStore;
+        this.clock = clock;
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -99,17 +102,23 @@ public class BidFunctionLoader {
                 cmd.hset(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_PRICE), utf8("10000"));
                 cmd.hset(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_STEP), utf8("1000"));
                 cmd.hset(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_END_MILLIS),
-                        utf8(String.valueOf(System.currentTimeMillis() + 3_600_000L)));
+                        utf8(String.valueOf(clock.millis() + 3_600_000L)));
                 cmd.hset(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_COUNT), utf8("0"));
+                // 2-1 新规则的两段规则时长（与 application.yml 默认 5s/5s 一致）
+                cmd.hset(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_QUIET_MILLIS), utf8("5000"));
+                cmd.hset(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_CONFIRM_MILLIS), utf8("5000"));
 
                 // 用例1：合法加价 110 元(11000) >= 10000 + 1000 → 接受并推进。
-                // 首次出价的人原本不在榜，所以 prevRank=-1、newRank=1。
+                // 首次出价的人原本不在榜，所以 prevRank=-1、newRank=1；
+                // 且结束时刻被重置为受理时刻 + quiet + confirm（≈ now + 10s，容差 2s）。
+                long beforeFirst = clock.millis();
                 List<Object> ok = callBid(cmd, "11000", "9001");
                 boolean okPass = ok != null && ok.size() >= 8
                         && asInt(ok.get(0)) == BidRedisKeys.CODE_OK
                         && asLong(ok.get(1)) == 10000L
                         && asLong(ok.get(2)) == 11000L
                         && asLong(ok.get(3)) == 1L
+                        && Math.abs(asLong(ok.get(5)) - (beforeFirst + 10_000L)) < 2_000L
                         && asLong(ok.get(6)) == -1L
                         && asLong(ok.get(7)) == 1L;
 
@@ -138,50 +147,48 @@ public class BidFunctionLoader {
                 boolean rankRejectPass = cmd.zscore(SELFTEST_RANK_KEY, utf8("9002")) == null
                         && cmd.zcard(SELFTEST_RANK_KEY) != null && cmd.zcard(SELFTEST_RANK_KEY) == 1L;
 
-                // 用例3（b6 防绝杀顺延）：把结束时刻改到 5 秒后、保护窗口 15 秒、封顶 10 分钟后，
-                // 出一手合法加价 130 元(13000) → 结束时刻应被推到 now+15s，
-                // 即返回数组第 6 位 ≈ 受理时刻 + 15000。容差 2 秒：callBid 里的受理时刻与此处取的时刻差几毫秒。
-                long now = System.currentTimeMillis();
-                cmd.hset(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_END_MILLIS), utf8(String.valueOf(now + 5_000L)));
-                cmd.hset(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_PROTECT_MILLIS), utf8("15000"));
-                cmd.hset(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_MAX_END_MILLIS), utf8(String.valueOf(now + 600_000L)));
+                // 用例3（2-1 每手重置结束时刻）：把结束时刻改到 1 秒后（首手窗口快到期），
+                // 出一手合法加价 130 元(13000) → 结束时刻应被无条件重置为 now + 5000 + 5000 = now + 10s，
+                // 即返回数组第 6 位 ≈ 受理时刻 + 10000。容差 2 秒。
+                long now = clock.millis();
+                cmd.hset(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_END_MILLIS), utf8(String.valueOf(now + 1_000L)));
                 List<Object> ext = callBid(cmd, "13000", "9003");
                 boolean extPass = ext != null && ext.size() >= 6
                         && asInt(ext.get(0)) == BidRedisKeys.CODE_OK
-                        && Math.abs(asLong(ext.get(5)) - (now + 15_000L)) < 2_000L;
+                        && Math.abs(asLong(ext.get(5)) - (now + 10_000L)) < 2_000L;
 
-                // 用例3b（1-6 顺延计数）：上一条用例真的触发了顺延，extendCount 应为 1。
-                // 落锤时要把这个数回写 auction_goods.extend_count，所以它必须由 Lua 在顺延生效的那一刻计。
-                boolean extendCountPass = asLongText(cmd.hget(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_EXTEND_COUNT))) == 1L;
+                // 用例3b（2-1）：重置后的结束时刻已写回热态，与返回值一致（落锤/直播快照都读它）。
+                boolean resetStoredPass = asLongText(cmd.hget(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_END_MILLIS)))
+                        == asLong(ext.get(5));
 
-                // 用例4（1-6 未到期）：此刻 endMillis 已被顺延到 now+15s，尚未到期 → NOT_DUE，
+                // 用例4（1-6 未到期）：此刻 endMillis 已被重置到 now+10s，尚未到期 → NOT_DUE，
                 // 且回带的 endMillis 必须等于出价函数返回的那个 ——
                 // 扫描器靠它区分"没扫到"与"扫到了但真的还没到"。
                 long dueEnd = asLong(ext.get(5));
-                List<Object> notDue = callSettle(cmd, System.currentTimeMillis(), 0L);
+                List<Object> notDue = callSettle(cmd, clock.millis(), 0L);
                 boolean notDuePass = notDue != null && notDue.size() >= 2
                         && asInt(notDue.get(0)) == BidRedisKeys.CODE_SETTLE_NOT_DUE
                         && asLong(notDue.get(1)) == dueEnd;
 
                 // 用例5（1-6 到期冻结）：把结束时刻改到 1 秒前 → SETTLED 并回带快照。
                 // 三件事必须同时成立：热态键已被删（冻结）、排名键拿到过期时间而不是被删、
-                // 快照里的价/人/次/顺延数与前面用例累出来的结果一致。
+                // 快照里的价/人/次数与前面用例累出来的结果一致（extendCount 恒 0：新规则无顺延）。
                 cmd.hset(SELFTEST_KEY, utf8(BidRedisKeys.FIELD_END_MILLIS),
-                        utf8(String.valueOf(System.currentTimeMillis() - 1_000L)));
-                List<Object> settled = callSettle(cmd, System.currentTimeMillis(), 3_600L);
+                        utf8(String.valueOf(clock.millis() - 1_000L)));
+                List<Object> settled = callSettle(cmd, clock.millis(), 3_600L);
                 Long rankTtl = cmd.ttl(SELFTEST_RANK_KEY);
                 boolean settlePass = settled != null && settled.size() >= 6
                         && asInt(settled.get(0)) == BidRedisKeys.CODE_SETTLE_OK
                         && asLong(settled.get(1)) == 13000L
                         && "9003".equals(asText(settled.get(2)))
                         && asLong(settled.get(3)) == 3L
-                        && asLong(settled.get(5)) == 1L
+                        && asLong(settled.get(5)) == 0L
                         && cmd.exists(SELFTEST_KEY) == 0L
                         && rankTtl != null && rankTtl > 0L;
 
                 // 用例6（1-6 幂等）：再落一次锤 → NOT_FOUND。多实例并发落锤时只有一个实例能拿到快照，
                 // 其余拿到 NOT_FOUND 后必须放弃而不是报错；这条用例就是那个"其余"的预演。
-                List<Object> twice = callSettle(cmd, System.currentTimeMillis(), 3_600L);
+                List<Object> twice = callSettle(cmd, clock.millis(), 3_600L);
                 boolean settleIdemPass = twice != null && !twice.isEmpty()
                         && asInt(twice.get(0)) == BidRedisKeys.CODE_SETTLE_NOT_FOUND;
 
@@ -189,13 +196,13 @@ public class BidFunctionLoader {
                 cmd.del(SELFTEST_RANK_KEY);
 
                 if (okPass && lowPass && extPass && rankPass && rankRejectPass && rankMovePass
-                        && extendCountPass && notDuePass && settlePass && settleIdemPass) {
-                    log.info("出价与落锤函数自测通过：合法加价被接受(prev=10000分→new=11000分,count=1)、加价不足被拒(code={})、临近结束被顺延并计数、排名与名次同步更新、落锤三态(未到期/到期冻结/重复落锤)正确，FCALL 链路可用",
+                        && resetStoredPass && notDuePass && settlePass && settleIdemPass) {
+                    log.info("出价与落锤函数自测通过：合法加价被接受(prev=10000分→new=11000分,count=1)、加价不足被拒(code={})、每手出价重置结束时刻(now+10s)并写回热态、排名与名次同步更新、落锤三态(未到期/到期冻结/重复落锤)正确，FCALL 链路可用",
                             BidRedisKeys.CODE_PRICE_TOO_LOW);
                 } else {
-                    log.error("出价与落锤函数自测未通过：okPass={} lowPass={} extPass={} rankPass={} rankRejectPass={} rankMovePass={} extendCountPass={} notDuePass={} settlePass={} settleIdemPass={} ok={} again={} low={} ext={} notDue={} settled={} twice={}",
+                    log.error("出价与落锤函数自测未通过：okPass={} lowPass={} extPass={} rankPass={} rankRejectPass={} rankMovePass={} resetStoredPass={} notDuePass={} settlePass={} settleIdemPass={} ok={} again={} low={} ext={} notDue={} settled={} twice={}",
                             okPass, lowPass, extPass, rankPass, rankRejectPass, rankMovePass,
-                            extendCountPass, notDuePass, settlePass, settleIdemPass,
+                            resetStoredPass, notDuePass, settlePass, settleIdemPass,
                             ok, again, low, ext, notDue, settled, twice);
                 }
                 return null;
@@ -222,8 +229,8 @@ public class BidFunctionLoader {
         try {
             // 结束时刻设为过去 → 第一次 settle 立即到期并冻结；播种的是"无人出价"的热态。
             bidHotStateStore.seed(SELFTEST_GOODS_ID, 10_000L, 1_000L,
-                    System.currentTimeMillis() - 1_000L, 0L, 0L);
-            SettleOutcome settled = bidHotStateStore.settle(SELFTEST_GOODS_ID, System.currentTimeMillis(), 60L);
+                    clock.millis() - 1_000L, 5_000L, 5_000L);
+            SettleOutcome settled = bidHotStateStore.settle(SELFTEST_GOODS_ID, clock.millis(), 60L);
             // 无人出价：topUserId 必须翻译成 null 而不是 0 或空串本身。
             boolean facadePass = settled.isSettled()
                     && settled.priceFen() == 10_000L
@@ -232,7 +239,7 @@ public class BidFunctionLoader {
                     && settled.bidCount() == 0
                     && settled.extendCount() == 0;
 
-            SettleOutcome twice = bidHotStateStore.settle(SELFTEST_GOODS_ID, System.currentTimeMillis(), 60L);
+            SettleOutcome twice = bidHotStateStore.settle(SELFTEST_GOODS_ID, clock.millis(), 60L);
             boolean facadeIdemPass = twice.isNotFound();
 
             stringRedisTemplate.delete(BidRedisKeys.goodsState(SELFTEST_GOODS_ID));
@@ -253,7 +260,7 @@ public class BidFunctionLoader {
     private List<Object> callBid(RedisCommands<byte[], byte[]> cmd, String bidFen, String userId) {
         return cmd.fcall(BidRedisKeys.FUNCTION_BID, ScriptOutputType.MULTI,
                 new byte[][]{SELFTEST_KEY, SELFTEST_RANK_KEY},
-                new byte[][]{utf8(bidFen), utf8(userId), utf8(String.valueOf(System.currentTimeMillis()))});
+                new byte[][]{utf8(bidFen), utf8(userId), utf8(String.valueOf(clock.millis()))});
     }
 
     /** 以 MULTI 输出调用落锤函数：keys=[热态键, 排名键]，args=[判定时刻毫秒, 排名保留秒数]。 */

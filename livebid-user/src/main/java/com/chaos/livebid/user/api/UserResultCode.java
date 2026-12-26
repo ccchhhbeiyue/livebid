@@ -33,15 +33,9 @@ public enum UserResultCode implements ResultCode {
      */
     LOGIN_FAILED(40101, "用户名或密码错误"),
 
-    /**
-     * 令牌缺失、伪造或过期。
-     * <p>
-     * 与 LOGIN_FAILED 分开：密码错了要去登录页<b>重试凭证</b>，
-     * 令牌坏了（过期/被篡改）前端该做的是<b>静默重新登录</b>或提示会话失效，
-     * 两个分支的交互完全不同。三种原因（没带/伪造/过期）合并成一个码，
-     * 是因为对前端而言处置动作相同，且细分会泄露"这个令牌曾经存在过"。
-     */
-    TOKEN_INVALID(40102, "登录状态无效或已过期"),
+    // TOKEN_INVALID(40102) 阶段4 已上移至 CommonResultCode：
+    // 令牌验签搬到网关（livebid-gateway）后，40102 不再属于用户域独有，
+    // 网关的 JwtTokenProvider / 鉴权过滤器与各服务 CurrentLoginUser 都引用 CommonResultCode.TOKEN_INVALID。
 
     // ===== 403xx 账号状态 =====
 
@@ -53,12 +47,8 @@ public enum UserResultCode implements ResultCode {
      */
     USER_DISABLED(40301, "账号已被禁用，请联系客服"),
 
-    /**
-     * 身份确认但角色不够。与 401xx 的分界：401 是"我不知道你是谁"，
-     * 403 是"我知道你是谁但你不配" —— 前端前者跳登录、后者提示无权限，
-     * 分错码前端的分支逻辑就全错。
-     */
-    FORBIDDEN(40302, "无权访问该资源"),
+    // FORBIDDEN(40302) 阶段4 已上移至 CommonResultCode.ACCESS_FORBIDDEN：
+    // 网关角色规则（/actuator/** 仅运营可访问）需要它，不再属于用户域独有。
 
     // ===== 409xx 与现有数据冲突 =====
 

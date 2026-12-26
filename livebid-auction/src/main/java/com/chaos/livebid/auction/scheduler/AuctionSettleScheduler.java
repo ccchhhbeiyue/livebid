@@ -55,7 +55,12 @@ public class AuctionSettleScheduler {
     }
 
     /**
-     * 扫一轮：到期候选 + 待恢复，逐件交给落锤服务。
+     * 扫一轮：竞拍中候选 + 待恢复，逐件交给落锤服务。
+     * <p>
+     * 2-1 起候选是全部 status=1 的拍品（不再按 planned_end_time 过滤）：
+     * 新规则每手出价都把真实结束时刻重置为 now+quiet+confirm，可能早于
+     * 开拍时写下的 planned_end_time，按旧条件会漏锤。是否到期由 Lua 握
+     * 着的 endMillis 判定，未到期的回 NOT_DUE，下一轮继续扫。
      * <p>
      * 占位符刻意不写默认值：配置缺失时让启动直接失败并指出缺了哪一项，
      * 好过"用默认值悄悄跑起来、而运维以为自己配过了"。
@@ -64,20 +69,20 @@ public class AuctionSettleScheduler {
             fixedDelayString = "${auction.settle.scan-interval-ms}")
     public void scan() {
         try {
-            List<AuctionGoods> due = auctionGoodsMapper.selectDueForSettle(settleProperties.batchSize());
+            List<AuctionGoods> due = auctionGoodsMapper.selectBidding(settleProperties.batchSize());
             List<AuctionGoods> settling = auctionGoodsMapper.selectSettling(settleProperties.batchSize());
             if (due.isEmpty() && settling.isEmpty()) {
                 // 没有候选时直接返回、不打日志：扫描每秒一次，一条空日志会把有用的日志冲走。
                 return;
             }
             for (AuctionGoods goods : due) {
-                dispatch(goods, "到期候选");
+                dispatch(goods, "竞拍中候选");
             }
             for (AuctionGoods goods : settling) {
                 dispatch(goods, "待恢复");
             }
-            // 汇总用 DEBUG：顺延中的拍品每轮都会被扫到，INFO 会让它每秒刷一条。
-            log.debug("落锤扫描完成：到期候选 {} 件、待恢复 {} 件", due.size(), settling.size());
+            // 汇总用 DEBUG：未到期的竞拍中拍品每轮都会被扫到，INFO 会让它每秒刷一条。
+            log.debug("落锤扫描完成：竞拍中候选 {} 件、待恢复 {} 件", due.size(), settling.size());
         } catch (Exception e) {
             // 这里绝不能往外抛：抛出去这个调度任务就被取消，之后再也不会执行。
             log.error("落锤扫描异常（下一轮继续）", e);

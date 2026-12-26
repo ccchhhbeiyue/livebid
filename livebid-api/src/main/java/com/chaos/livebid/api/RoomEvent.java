@@ -29,7 +29,8 @@ import java.math.BigDecimal;
  * @param bidderId     出价事件：本次出价人；落锤事件：买受人（流拍时为 0）
  * @param currentPrice 出价事件：出价后的当前最高价；落锤事件：成交价（流拍时为起拍价），单位元
  * @param bidCount     出价事件：出价后的累计次数；落锤事件：全程有效出价次数
- * @param endTimeMillis 出价事件：顺延后的结束时刻；落锤事件：实际落锤时刻（epoch 毫秒）
+ * @param endTimeMillis 出价事件：本手出价重置后的结束时刻（2-1 起每手重置为 now+静默+确认）；
+ *                      落锤事件：实际落锤时刻（epoch 毫秒）
  * @param rankDiff     出价事件：本次导致的排名变化区间；落锤事件：最终榜单（流拍时为 null）
  */
 public record RoomEvent(String type,

@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.chaos</groupId>
+        <artifactId>livebid</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>livebid-platform</artifactId>
+    <name>livebid-platform</name>
+    <description>直播平台适配域：LivePlatformGateway 防腐层、领域模型与平台适配器</description>
+
+    <!--
+      3-2 防腐层（LivePlatformGateway） + 3-3 模拟适配器状态驱动 / 入站回调 / 跨域联动。
+      【依赖纪律】与 room/auction 相同：不依赖任何业务模块（room/auction/notify 都不认识）；
+      3-3 跨域联动（平台事件分发给业务域、开播/落锤出站通知）经 livebid-api 契约通信 ——
+      依赖跟着代码长，不提前堆。
+      Web 容器、校验实现、JSON 运行时与 Redis 连接工厂统一由启动模块 livebid-app 决定，
+      本模块只声明编译期真正需要的 API。
+    -->
+    <dependencies>
+        <!-- BusinessException / ResultCode：外部平台错误码统一翻译成本地业务码 -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-common</artifactId>
+        </dependency>
+
+        <!--
+          3-3 跨域契约：PlatformSyncApi / PlatformViewerEventListener / RoomQueryApi。
+          platform 域实现出站同步与入站分发，经 api 与 room/auction 通信，不直接依赖它们。
+        -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-api</artifactId>
+        </dependency>
+
+        <!-- @ConfigurationProperties / @Configuration / @Bean / @EnableConfigurationProperties -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot</artifactId>
+        </dependency>
+
+        <!--
+          只提供 @RestController / @RequestMapping / @RequestHeader / @RequestBody / @PathVariable
+          这些注解，不含 Tomcat 与 MVC 运行时（与 room/auction 同款）。
+        -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-web</artifactId>
+        </dependency>
+
+        <!--
+          StringRedisTemplate：回调防重放的 nonce 与 eventId 幂等占位（SETNX + TTL）。
+          只引标准抽象，运行期连接工厂由 livebid-app 的 starter-data-redis 统一装配，
+          本模块不另建连接（与 auction 的依赖纪律一致）。
+        -->
+        <dependency>
+            <groupId>org.springframework.data</groupId>
+            <artifactId>spring-data-redis</artifactId>
+        </dependency>
+
+        <!--
+          入站回调报文解析用 Boot 4 容器里的 Jackson 3（tools.jackson 的 JsonMapper）。
+          显式声明而不是指望 spring-web 传递带入：缺了会在编译期报找不到 JsonMapper
+          （notify 模块同款注释）。
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-json</artifactId>
+        </dependency>
+
+        <!-- 只为 @Slf4j。编译期注解处理器，optional 不传染给依赖本模块的人 -->
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!--
+          单元测试只需 JUnit API，不引 spring-boot-starter-test ——
+          它会把 Mockito/AssertJ/整个测试上下文都拖进来，而本模块单测测的是纯类与纯记录
+          （与 livebid-order 的测试依赖纪律一致）。
+        -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- ===== 阶段4：独立服务（端口 8086）运行期与共享支撑 ===== -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-web-support</artifactId>
+        </dependency>
+        <!-- 入站分发（PlatformInboundDispatcher）改调 room 服务的 /internal/rooms/viewer-events（Feign） -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-remote</artifactId>
+        </dependency>
+        <!-- 平台同步事件消费方：LivebidMqProperties + RocketMQ 原生客户端（DefaultMQPushConsumer） -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-mq</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-loadbalancer</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.alibaba.cloud</groupId>
+            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
+        </dependency>
+        <!-- 独立进程后需要 starter 提供连接工厂与 StringRedisTemplate（原先由 livebid-app 带入） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+
+</project>

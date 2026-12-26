@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.chaos</groupId>
+        <artifactId>livebid</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>livebid-remote</artifactId>
+    <name>livebid-remote</name>
+    <description>服务间调用：OpenFeign 客户端、内部令牌拦截器、livebid-api 契约的远程适配器</description>
+
+    <!--
+      阶段4 新增：把原本「同进程注入的 api 契约实现」换成「HTTP 远程调用」。
+      只有需要调用其他服务的服务才依赖本模块：auction / notify / platform。
+      被调用方（room / user / order）不依赖它 —— 它们持有契约的本地实现，并暴露 /internal/** 端点。
+    -->
+    <dependencies>
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-common</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-api</artifactId>
+        </dependency>
+
+        <!-- OpenFeign 5.0.4（版本由根 pom 的 Spring Cloud BOM 托管） -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-openfeign</artifactId>
+        </dependency>
+
+        <!-- @Configuration（RemoteClientConfig / 内部令牌拦截器装配） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+</project>

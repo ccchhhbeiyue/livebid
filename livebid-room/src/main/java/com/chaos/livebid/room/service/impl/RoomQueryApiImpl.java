@@ -41,4 +41,13 @@ public class RoomQueryApiImpl implements RoomQueryApi {
         }
         return liveRoomMapper.countLivingById(roomId) > 0;
     }
+
+    @Override
+    public String findRoomCodeById(Long roomId) {
+        // 同款 null 守卫：参数不合法就当"查不到"，返回 null 交调用方跳过。
+        if (roomId == null) {
+            return null;
+        }
+        return liveRoomMapper.selectRoomCodeById(roomId);
+    }
 }

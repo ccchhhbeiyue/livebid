@@ -3,6 +3,7 @@ package com.chaos.livebid.auction.controller;
 import com.chaos.livebid.api.RankEntry;
 import com.chaos.livebid.auction.dto.BidRequest;
 import com.chaos.livebid.auction.dto.BidResultVO;
+import com.chaos.livebid.auction.dto.GoodsLiveVO;
 import com.chaos.livebid.auction.service.BidRankService;
 import com.chaos.livebid.auction.service.BidService;
 import com.chaos.livebid.common.api.Result;
@@ -81,5 +82,19 @@ public class BidController {
                                         @RequestParam(defaultValue = "10")
                                         @Min(1) @Max(100) int top) {
         return Result.success(bidRankService.top(goodsId, top));
+    }
+
+    /**
+     * 竞拍热态快照（2-1）。
+     * <pre>{@code GET /goods/{goodsId}/live}</pre>
+     * <p>
+     * 【鉴权】与 rank 同口径：GET /goods/** 在白名单内，看热闹不需要登录。
+     * 中途进房/刷新的人靠它对齐当前价、领先者、结束时刻与阶段；
+     * “确认期”由前端按 endTimeMillis 与 quietMillis/confirmMillis 本地推算，
+     * 不新增 WebSocket 事件。
+     */
+    @GetMapping("/{goodsId}/live")
+    public Result<GoodsLiveVO> live(@PathVariable Long goodsId) {
+        return Result.success(bidService.live(goodsId));
     }
 }

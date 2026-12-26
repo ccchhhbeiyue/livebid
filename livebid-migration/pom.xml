@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.chaos</groupId>
+        <artifactId>livebid</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>livebid-migration</artifactId>
+    <name>livebid-migration</name>
+    <description>数据库迁移脚本（Flyway）：仅资源 jar，由 livebid-user 服务加载执行</description>
+
+    <!--
+      阶段4 把 db/migration 从 livebid-app 抽出的纯资源模块：
+      迁移脚本只有一份、只有一个服务（livebid-user）挂 Flyway 执行，
+      其余 DB 服务（room/auction/order）只引 mybatis + mysql 驱动，不引 Flyway。
+      打成 jar 后位于 classpath:db/migration/*，Flyway 的 locations: classpath:db/migration 直接可扫到。
+    -->
+
+</project>

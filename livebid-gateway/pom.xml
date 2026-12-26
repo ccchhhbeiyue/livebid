@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.chaos</groupId>
+        <artifactId>livebid</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>livebid-gateway</artifactId>
+    <name>livebid-gateway</name>
+    <description>API 网关：统一入口、JWT 鉴权、路由转发到各业务服务（端口 8080）</description>
+
+    <!--
+      阶段4 新增：Spring Cloud Gateway（WebFlux 响应式栈）。
+      ★ 绝不能依赖 livebid-web-support（它引 spring-webmvc）：
+        Spring Cloud Gateway 启动时会检查 classpath，发现 spring-webmvc 即报错拒绝启动。
+        网关只依赖 common + auth（纯 JWT 工具，不带 web）+ gateway starter + nacos + loadbalancer + actuator。
+    -->
+    <dependencies>
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-common</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-auth</artifactId>
+        </dependency>
+        <!-- TrustedHeaders：网关注入的 X-User-Id / X-User-Role 头名契约（与 web-support 过滤器共用） -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-api</artifactId>
+        </dependency>
+
+        <!-- 鉴权过滤器拒绝时用 JsonMapper 序列化统一 Result（WebFlux starter 也传递提供，这里显式声明） -->
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+
+        <!-- Gateway 5.0.6（版本由根 pom 的 Spring Cloud BOM 托管） -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-gateway-server-webflux</artifactId>
+        </dependency>
+
+        <!-- 服务发现：按 spring.application.name 从 Nacos 拉取实例列表 -->
+        <dependency>
+            <groupId>com.alibaba.cloud</groupId>
+            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
+        </dependency>
+        <!-- 路由里 lb://livebid-xxx 需要客户端负载均衡解析实例 -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-loadbalancer</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+
+</project>

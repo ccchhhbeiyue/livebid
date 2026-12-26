@@ -79,24 +79,22 @@ public final class BidRedisKeys {
     public static final String FIELD_PRICE = "price";
     /** 加价步长，单位：分（整数） */
     public static final String FIELD_STEP = "step";
-    /** 计划结束时刻，epoch 毫秒 */
+    /** 当前结束时刻，epoch 毫秒：首手窗口截止，或最后一手出价 + 静默 + 确认（2-1） */
     public static final String FIELD_END_MILLIS = "endMillis";
     /** 有效出价次数 */
     public static final String FIELD_COUNT = "count";
     /** 当前最高出价人 ID */
     public static final String FIELD_TOP_USER_ID = "topUserId";
-    /** 最新有效出价时刻，epoch 毫秒（防绝杀顺延判定依据） */
+    /** 最新有效出价时刻，epoch 毫秒（每手重置模型下由出价写入，供审计/排查） */
     public static final String FIELD_TOP_BID_TIME_MILLIS = "topBidTimeMillis";
-    /** 防绝杀保护窗口，epoch 毫秒；0 表示不顺延（b6） */
-    public static final String FIELD_PROTECT_MILLIS = "protectMillis";
-    /** 顺延封顶时刻，epoch 毫秒 = 原始结束时刻 + 最大顺延；endMillis 不得超过它（b6） */
-    public static final String FIELD_MAX_END_MILLIS = "maxEndMillis";
-    /** 顺延生效次数，落锤时回写 auction_goods.extend_count（1-6） */
-    public static final String FIELD_EXTEND_COUNT = "extendCount";
+    /** 出价后静默窗口（毫秒）：最后一手出价后等待加价的时间（2-1） */
+    public static final String FIELD_QUIET_MILLIS = "quietMillis";
+    /** 确认窗口（毫秒）：静默期满后的成交倒计时长度（2-1） */
+    public static final String FIELD_CONFIRM_MILLIS = "confirmMillis";
 
     // ===== 出价函数返回码（与 Lua 里的 local 常量逐一对应）=====
 
-    /** 出价成功，返回数组为 {OK, 出价前价分, 新价分, 新出价次数, 受理时刻, 顺延后的结束时刻} */
+    /** 出价成功，返回数组为 {OK, 出价前价分, 新价分, 新出价次数, 受理时刻, 重置后的结束时刻, prevRank, newRank} */
     public static final int CODE_OK = 0;
     /** 拍品不在竞拍中（热态 key 不存在：未开拍或已落锤清理） */
     public static final int CODE_STATUS_NOT_ALLOW = 1;
@@ -109,9 +107,9 @@ public final class BidRedisKeys {
     // 刻意从 20 起跳而不是复用 0/1/2：两个函数共用一个常量池，
     // 若落锤成功也叫 0，读代码的人会误以为它与出价成功同义。
 
-    /** 已到期并冻结，返回 { 20, 成交价分, 最高出价人, 出价次数, 最新出价时刻, 顺延次数 } */
+    /** 已到期并冻结，返回 { 20, 成交价分, 最高出价人, 出价次数, 最新出价时刻, 顺延次数 }（顺延次数 2-1 起恒 0） */
     public static final int CODE_SETTLE_OK = 20;
-    /** 未到期（多为防绝杀顺延推后），返回 { 21, 当前 endMillis } */
+    /** 未到期（首手窗口未到或重置周期未走完），返回 { 21, 当前 endMillis } */
     public static final int CODE_SETTLE_NOT_DUE = 21;
     /** 热态不存在或字段残缺，无法判定，返回 { 22 } */
     public static final int CODE_SETTLE_NOT_FOUND = 22;

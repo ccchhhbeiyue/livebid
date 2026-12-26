@@ -79,14 +79,14 @@ function New-Account([string]$username, [int]$role) {
 
 # 建独立房间 + 拍品并开拍，返回拍品 id 与热态键。
 # 每个场景都要自己的房间：一个房间同时只允许一件拍品在拍（GOODS_ROOM_BUSY），复用会互相干扰。
-function New-Auction([string]$title, [double]$startYuan, [double]$stepYuan, [int]$durationSec) {
+function New-Auction([string]$title, [double]$startYuan, [double]$stepYuan) {
     $r = Invoke-Case POST "$root/rooms" @{ roomTitle = $title } $Anchor.Token
     $roomCode = $r.Json.data
     if (-not $roomCode) { throw "建房失败：$title" }
     $roomId = (Invoke-Case GET "$root/rooms/$roomCode" $null $null).Json.data.roomId
     $g = (Invoke-Case POST "$root/goods" @{
             roomId = $roomId; goodsName = $title; startPrice = $startYuan
-            stepPrice = $stepYuan; durationSeconds = $durationSec
+            stepPrice = $stepYuan
         } $Anchor.Token).Json.data
     if (-not $g) { throw "挂拍品失败：$title" }
     Invoke-Case POST "$root/rooms/$roomCode/start" $null $Anchor.Token | Out-Null
@@ -129,7 +129,7 @@ $N         = 200      # 每轮并发线程数
 for ($round = 1; $round -le 3; $round++) {
     Write-Output ''
     Write-Output "---------- 场景1 第 $round 轮：$N 线程并发抢价（distinct）----------"
-    $a = New-Auction "并发抢价拍品R$round" 100.00 10.00 600
+    $a = New-Auction "并发抢价拍品R$round" 100.00 10.00
     $g = $a.GoodsId; $key = $a.Key
     $s = Run-Stress 'distinct' $g $N $START_FEN $STEP_FEN
 
@@ -192,7 +192,7 @@ select count(*) from (
 # ============================================================================
 Write-Output ''
 Write-Output "---------- 场景2：$N 线程共用同一 requestId（并发幂等）----------"
-$a = New-Auction '并发幂等拍品' 100.00 10.00 600
+$a = New-Auction '并发幂等拍品' 100.00 10.00
 $g = $a.GoodsId; $key = $a.Key
 # 压测程序在非 distinct 模式下所有线程都出 startPriceFen，所以这里必须传 11000（起拍价+一个步长），
 # 传起拍价 10000 会被 Lua 的加价校验全部拒掉。
@@ -218,7 +218,7 @@ Report '并发幂等：无异常响应（other=0）' ($other -eq 0) "other=$othe
 # ============================================================================
 Write-Output ''
 Write-Output "---------- 场景3：$N 线程不同 requestId 出同一价（同价只成一条）----------"
-$a = New-Auction '同价并发拍品' 100.00 10.00 600
+$a = New-Auction '同价并发拍品' 100.00 10.00
 $g = $a.GoodsId; $key = $a.Key
 $s = Run-Stress 'same' $g $N ([long]11000) $STEP_FEN
 

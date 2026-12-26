@@ -8,6 +8,8 @@ import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.time.Clock;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -35,10 +37,12 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
 
     private final RoomSessionRegistry registry;
     private final JsonMapper jsonMapper;
+    private final Clock clock;
 
-    public RoomWebSocketHandler(RoomSessionRegistry registry, JsonMapper jsonMapper) {
+    public RoomWebSocketHandler(RoomSessionRegistry registry, JsonMapper jsonMapper, Clock clock) {
         this.registry = registry;
         this.jsonMapper = jsonMapper;
+        this.clock = clock;
     }
 
     @Override
@@ -47,10 +51,13 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
         registry.register(roomId, session);
         // 回一条 connected：让前端能确认"我确实连上了、订阅的是这个房间"，
         // 而不是靠猜。顺带把当前在线数给它，直播间页面可以直接显示。
+        // 3-1 时钟对齐：附上服务端此刻时刻，前端一进来就能做一次粗对齐——
+        // 握手耗时未知所以精度有限，随后的心跳 pong 往返校准会把它修正到毫秒级。
         send(session, Map.of(
                 "type", TYPE_CONNECTED,
                 "roomId", roomId,
-                "onlineCount", registry.sessions(roomId).size()));
+                "onlineCount", registry.sessions(roomId).size(),
+                "serverTimeMillis", clock.millis()));
         log.info("WebSocket 连接建立 sessionId={}, roomId={}, 本房间连接数={}",
                 session.getId(), roomId, registry.sessions(roomId).size());
     }
@@ -62,7 +69,7 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
         try {
             Map<String, Object> body = jsonMapper.readValue(payload, Map.class);
             if (TYPE_PING.equals(body.get("type"))) {
-                send(session, Map.of("type", TYPE_PONG, "ts", System.currentTimeMillis()));
+                send(session, pong(body));
             }
             // 其余类型一律忽略：这条通道不接受任何业务指令。
         } catch (Exception e) {
@@ -70,6 +77,28 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
             // 断开的代价（前端要重连）远大于忽略一条垃圾消息。
             log.debug("忽略无法解析的入站消息 sessionId={}, 原因={}", session.getId(), e.getMessage());
         }
+    }
+
+    /**
+     * 组装心跳回包（3-1 时钟对齐）。
+     * <p>
+     * 【字段约定】
+     * <ul>
+     *   <li>{@code ts}：服务端处理时刻（epoch 毫秒）。沿用 1-5 的字段名（WsProbe 按 "ts": 断言）。</li>
+     *   <li>{@code clientTs}：回显 ping 里客户端带上的发起时刻（没带就不回）。
+     *       客户端拿 t0=clientTs、t1=ts、t3=收到 pong 的本机时刻，
+     *       按往返中点估算时钟偏移：offset = t1 - (t0 + t3) / 2。</li>
+     * </ul>
+     */
+    private Map<String, Object> pong(Map<String, Object> body) {
+        Map<String, Object> reply = new LinkedHashMap<>();
+        reply.put("type", TYPE_PONG);
+        reply.put("ts", clock.millis());
+        Object clientTs = body.get("clientTs");
+        if (clientTs instanceof Number number) {
+            reply.put("clientTs", number.longValue());
+        }
+        return reply;
     }
 
     @Override

@@ -70,8 +70,8 @@ $r = Invoke-Case POST "$root/rooms" @{ roomTitle = '开拍冒烟直播间' } $An
 $roomCode = $r.Json.data
 if (-not $roomCode) { throw '建房失败，无法继续' }
 $roomId = (Invoke-Case GET "$root/rooms/$roomCode" $null $null).Json.data.roomId
-$g1 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '开拍冒烟拍品1'; startPrice = 100.00; stepPrice = 10.00; durationSeconds = 300 } $Anchor.Token).Json.data
-$g2 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '开拍冒烟拍品2'; startPrice = 200.00; stepPrice = 20.00; durationSeconds = 300 } $Anchor.Token).Json.data
+$g1 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '开拍冒烟拍品1'; startPrice = 100.00; stepPrice = 10.00 } $Anchor.Token).Json.data
+$g2 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '开拍冒烟拍品2'; startPrice = 200.00; stepPrice = 20.00 } $Anchor.Token).Json.data
 if (-not $g1 -or -not $g2) { throw '挂拍品失败，无法继续' }
 Write-Output "准备  roomCode=$roomCode roomId=$roomId g1=$g1 g2=$g2 / 主播=$($Anchor.UserId) 隔壁=$($Anchor2.UserId) 运营=$($Op.UserId) 观众=$($Aud.UserId)"
 

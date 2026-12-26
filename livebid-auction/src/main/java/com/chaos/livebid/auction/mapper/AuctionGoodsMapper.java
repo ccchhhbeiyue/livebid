@@ -99,15 +99,24 @@ public interface AuctionGoodsMapper {
     List<AuctionGoods> selectPage(AuctionGoodsPageQuery query);
 
     /**
-     * 开拍：0未开始 → 1竞拍中，一次性写全开拍时刻的字段（r5）。
+     * 开拍：0未开始 → 1竞拍中，一次性写全开拍时刻的字段（r5，2-1 规则重构）。
      * <p>
      * 归属（seller_id）与状态（status=0）守卫都写进 WHERE，与 update/delete 同款：
      * 并发双击开拍只有一个命中，另一个 rows=0 走归因。current_price 重置为 start_price
      * （创建时已相等，但开拍是计价的权威起点，显式重置表达业务语义）。
-     * 三个时间全用 DB 的 NOW(3)，planned_end_time 由 duration_seconds 算出 ——
-     * 时钟权威只有一个，不在 Java 侧 now()（理由见 r2 的 startByAnchor）。
+     * 三个时间全用 DB 的 NOW(3)：时钟权威只有一个，不在 Java 侧 now()
+     * （理由见 r2 的 startByAnchor）。
+     * <p>
+     * 【2-1 起 planned_end_time 的语义变了】
+     * 商品不再自带 duration_seconds，写入的是"首手窗口截止"= 开拍 + auction.rule.first-bid-window：
+     * 这么久内无人出价即到期流拍。有人出价后结束时刻改由 Redis 热态 endMillis 表达
+     * （每手出价重置为 now + quiet + confirm），本列不再回写，退化为审计字段。
+     *
+     * @param windowSeconds 首手窗口秒数（来自平台配置 auction.rule.first-bid-window，不接受调用方传参）
      */
-    int startBySeller(@Param("goodsId") Long goodsId, @Param("sellerId") Long sellerId);
+    int startBySeller(@Param("goodsId") Long goodsId,
+                      @Param("sellerId") Long sellerId,
+                      @Param("windowSeconds") long windowSeconds);
 
     /**
      * 统计某房间"竞拍中"（status=1）的拍品数，供开拍的互斥校验（r5）。
@@ -116,24 +125,27 @@ public interface AuctionGoodsMapper {
     long countBiddingByRoom(@Param("roomId") Long roomId);
 
     /**
-     * 落锤候选（1-6）：竞拍中且计划结束时刻已过的拍品。
+     * 落锤候选（1-6，2-1 改为扫全部竞拍中）：status=1 的所有拍品。
      * <p>
-     * 【为什么条件是 planned_end_time <= NOW(3)，而不是别的】
-     * planned_end_time 是开拍时由 DB 的 NOW(3) 写下的，与它比较当然也用 DB 时钟；
-     * 而"现在到底能不能冻结"由 Lua 用应用时钟判定（与出价同一时钟源）。
-     * 两个时钟若有偏差，后果是"晚一点"而不是"漏"：扫到了但 Lua 说未到期，
-     * 下一轮还会扫到 —— 因为 planned_end_time 不回写（实体注释：开拍时写入且不再修改）。
+     * 【为什么不再带 planned_end_time <= NOW(3) 条件 —— 这是 2-1 最关键的修正】
+     * 新规则下每手出价都会把真实结束时刻重置为 now + quiet + confirm（约 10 秒），
+     * 往往早于开拍时写下的 planned_end_time（首手窗口 30 秒）。
+     * 若仍按 "planned_end_time <= NOW()" 捞候选，最后一次出价后真实已到期、
+     * 但 planned_end_time 还在未来的拍品会被漏扫 —— 落锤迟到 20 秒以上。
+     * 反过来，按老条件先扫到的"首手窗口已过但刚有人出价"的拍品会被 Lua 回 NOT_DUE，
+     * 只是平白多扫一轮。到期判定权彻底交给 Lua（它手里才有 endMillis），
+     * MySQL 只回答"哪些还在竞拍中"这个状态问题。
      * <p>
-     * 【为什么顺延中的拍品会被反复扫到】
-     * 防绝杀顺延只改 Redis 的 endMillis，不回写本列，所以它永远满足本条件，
-     * 只是每轮被 Lua 回一个 NOT_DUE。批量上限要为此留余量。
+     * 【为什么绝不早扫会漏】
+     * 未到期的会每轮被扫到并回 NOT_DUE，直到真到期那一轮成功落锤；
+     * 批量上限须覆盖"同时在竞拍中的全部拍品"这一实际规模（settle.batch-size）。
      * <p>
-     * 走 idx_status_planned_end (status, planned_end_time)：status 等值 + planned_end_time 范围 + 同列排序，
-     * 索引有序，零 filesort。
+     * 走 idx_status_planned_end 的 status 前缀；ORDER BY planned_end_time 保留，
+     * 让等待最久的优先被处理（积压时语义仍是先来先落）。
      *
      * @param limit 单轮最多取几件
      */
-    List<AuctionGoods> selectDueForSettle(@Param("limit") int limit);
+    List<AuctionGoods> selectBidding(@Param("limit") int limit);
 
     /**
      * 待恢复（1-6）：已冻结但第二段（成交/流拍）尚未完成的拍品，status=2。
@@ -160,7 +172,7 @@ public interface AuctionGoodsMapper {
      * @param topUserId    最高出价人，无人出价时为 null
      * @param topBidTime   最新有效出价时刻，无人出价时为 null
      * @param bidCount     有效出价次数
-     * @param extendCount  防绝杀顺延生效次数
+     * @param extendCount  顺延次数（2-1 起恒为 0，返回位保留以维持列与解析契约）
      * @return 影响行数；0 表示状态守卫未命中
      */
     int markSettling(@Param("goodsId") Long goodsId,

@@ -19,14 +19,17 @@
 -- （b2 落地），是竞拍进行中的权威值。出价校验只读这个 hash，不接受调用方传 step/
 -- endTime——那会与价格校验脱钩、且可被篡改。客户端一次出价只提供：金额、人、时刻。
 --
--- 【防绝杀顺延（b6）】
--- 最后几秒的出价若到点就结束，出价者即"绝杀"成功、其余人来不及反应。这里做软结束：
--- 出价被接受且距结束不足 protectMillis 时，把 endMillis 推到 now + protectMillis。
--- 两个参数同样存在热态里由 Lua 自己读（不接受调用方传），与 step 同理——
+-- 【出价重置结束时刻（2-1 新规则，替代 b6 防绝杀顺延）】
+-- 开拍播种的 endMillis = now + 首手窗口（默认 30s）：窗口内无人出价即到期流拍。
+-- 每手有效出价把 endMillis 无条件重置为 now + quietMillis + confirmMillis（默认 5s+5s=10s）：
+-- 前 quietMillis 是静默等待期（仍可加价，加价再重置）；满 quietMillis 无人加价即进入
+-- confirmMillis 确认期（前端提示「X 秒后商品将被某某获取」并倒数），到期无人加价即成交。
+-- 两段时长随热态播种、由 Lua 自己读（不接受调用方传），与 step 同理——
 -- 客户端能传就能无限续命。
--- 封顶用 maxEndMillis（= 原始结束时刻 + 最大顺延）：两人轮流出价会让拍卖永不结束，
--- 到顶后 endMillis 不再变化。
--- 顺延判断必须放在"已过期"判定之后：反了的话，一个已结束的拍品会被迟到的出价复活。
+-- 重置必须在"已过期"判定之后：反了的话，一个已结束的拍品会被迟到的出价复活。
+-- 【为什么每手都重置、不做"距结束不足 X 才重置"】
+-- 新规则里结束时刻完全由"最后一手出价"决定，不存在固定结束时刻这个锚点：
+-- 静默期与确认期都从最后一手起算，所以无条件重置，也不再有"顺延到顶"的封顶概念。
 --
 -- 【实时排名（1-4）】
 -- 每次成功出价同步写 ZSet：member = 出价人，score = 出价金额（分）。
@@ -62,7 +65,7 @@ local REJECT_PRICE_TOO_LOW    = 3  -- 出价 < 当前价 + 步长
 -- 落锤返回码。刻意从 20 起跳而不是复用 0/1/2：
 -- 两个函数共用一个常量池，若落锤成功也叫 0，读代码的人会误以为它与出价成功同义。
 local SETTLE_OK        = 20  -- 已到期并冻结，返回结算快照
-local SETTLE_NOT_DUE   = 21  -- 未到期（可能被防绝杀顺延推后），回带当前 endMillis
+local SETTLE_NOT_DUE   = 21  -- 未到期（首手窗口未到或重置周期未走完），回带当前 endMillis
 local SETTLE_NOT_FOUND = 22  -- 热态不存在或字段残缺，无法判定
 
 -- KEYS[1] = 拍品竞拍热态 hash：bid:goods:{goodsId}
@@ -73,7 +76,7 @@ local SETTLE_NOT_FOUND = 22  -- 热态不存在或字段残缺，无法判定
 --
 -- 返回数组（FCALL 以 MULTI 取回）：
 --   成功 { OK, prevPriceFen, newPriceFen, newCount, nowMillis, endMillis, prevRank, newRank }
---        endMillis 为顺延后的结束时刻（未顺延则等于原值），供前端刷新倒计时。
+--        endMillis 为每手重置后的结束时刻（now + 静默 + 确认），供前端刷新倒计时。
 --        prevRank/newRank 是出价人在本次出价前后的名次（1 起），供 1-5 算排名增量 diff。
 --   拒绝 { rejectCode, currentPriceFen }   currentPriceFen 供 Java 组装"当前价 X"的提示
 local function bid(keys, args)
@@ -89,17 +92,21 @@ local function bid(keys, args)
     local priceFen  = tonumber(redis.call('HGET', key, 'price'))
     local stepFen   = tonumber(redis.call('HGET', key, 'step'))
     local endMillis = tonumber(redis.call('HGET', key, 'endMillis'))
-    -- 缺失时当 0 = 不顺延。老热态（b6 之前播种的）与启动自测的临时键都不带这两个字段，
-    -- 用 or 0 兜底而不是报错：否则升级 Lua 会让正在竞拍的拍品突然不可出价。
-    local protectMillis = tonumber(redis.call('HGET', key, 'protectMillis')) or 0
-    local maxEndMillis  = tonumber(redis.call('HGET', key, 'maxEndMillis')) or 0
+    -- 规则时长随热态播种（平台规则，不接受调用方传参）。
+    -- 字段残缺（旧规则版本播种的热态）按"不处于竞拍"拒绝：等落锤扫描按其 endMillis 正常收尾，
+    -- 而不是拿缺省值算出一个错误的结束时刻。
+    local quietMillis   = tonumber(redis.call('HGET', key, 'quietMillis'))
+    local confirmMillis = tonumber(redis.call('HGET', key, 'confirmMillis'))
+    if not quietMillis or not confirmMillis or quietMillis < 0 or confirmMillis < 0 then
+        return { REJECT_STATUS_NOT_ALLOW, 0 }
+    end
 
     local bidFen    = tonumber(args[1])
     local userId    = args[2]
     local nowMillis = tonumber(args[3])
 
-    -- 时间窗口：过了计划结束时间的出价一律拒。
-    -- 注意这个判定必须在顺延逻辑之前——已结束的拍品不能被迟到的出价复活。
+    -- 时间窗口：过了当前结束时刻（首手窗口截止 / 最后一手 + 静默 + 确认）的出价一律拒。
+    -- 注意这个判定必须在重置逻辑之前——已结束的拍品不能被迟到的出价复活。
     if nowMillis > endMillis then
         return { REJECT_ENDED, priceFen }
     end
@@ -123,34 +130,18 @@ local function bid(keys, args)
     local prevRankRaw = redis.call('ZREVRANK', rankKey, userId)
     local prevRank = (prevRankRaw and prevRankRaw + 1) or -1
     local newCount = redis.call('HINCRBY', key, 'count', 1)
+    -- 每手有效出价重置结束时刻：now + 静默 + 确认。新周期由这手重新起算。
+    local newEnd = nowMillis + quietMillis + confirmMillis
     redis.call('HSET', key,
         'price', bidFen,
         'topUserId', userId,
-        'topBidTimeMillis', nowMillis)
+        'topBidTimeMillis', nowMillis,
+        'endMillis', newEnd)
     -- 实时排名：与价格推进同处一个原子操作。score 单位是分，与 price 同口径。
     redis.call('ZADD', rankKey, bidFen, userId)
     -- 出价后的名次。ZADD 刚写过，出价人必然在榜，所以不会是 nil；
     -- +1 是因为 ZREVRANK 从 0 起，而对外的名次从 1 起。
     local newRank = redis.call('ZREVRANK', rankKey, userId) + 1
-
-    -- 防绝杀顺延：仅当距结束不足保护窗口时生效，且不越过 maxEndMillis 封顶。
-    -- endMillis >= nowMillis 已被上面的过期判定保证，所以相减不会得到负数。
-    -- 封顶后的 candidate 若不大于原 endMillis（已到顶），则不再顺延。
-    local newEnd = endMillis
-    if protectMillis > 0 and (endMillis - nowMillis) < protectMillis then
-        local candidate = nowMillis + protectMillis
-        if candidate > maxEndMillis then
-            candidate = maxEndMillis
-        end
-        if candidate > endMillis then
-            newEnd = candidate
-            redis.call('HSET', key, 'endMillis', newEnd)
-            -- 顺延次数 +1（1-6）：落锤时回写 auction_goods.extend_count，用于复盘"是否被恶意狙击"。
-            -- 只能在这里计数 —— 只有 Lua 知道顺延真的生效了；事后用时长推算会把"到顶未顺延"
-            -- 与"顺延了"混为一谈。老热态没有这个字段，HINCRBY 从 0 起算，不会报错。
-            redis.call('HINCRBY', key, 'extendCount', 1)
-        end
-    end
 
     return { OK, prevFen, bidFen, newCount, nowMillis, newEnd, prevRank, newRank }
 end
@@ -185,7 +176,7 @@ end
 -- 落锤后前端还要展示最终榜单。设过期而不是永久保留，是因为每个拍品的 ZSet
 -- 都会留下一份，不设过期就是按"历史拍品总数"线性增长的内存泄漏。
 -- 过期时间由 Java 传入而不是写死在 Lua：它是运维参数（改配置即可），
--- 不是竞拍规则 —— 与顺延参数那种"能传就能无限续命"的平台规则性质不同。
+-- 不是竞拍规则 —— 与静默/确认窗口那种"能传就能无限续命"的平台规则性质不同。
 -- ==========================================================================
 local function settle(keys, args)
     local key = keys[1]
@@ -204,9 +195,9 @@ local function settle(keys, args)
 
     local nowMillis = tonumber(args[1])
     if nowMillis < endMillis then
-        -- 还没到期。最常见的原因是防绝杀顺延把 endMillis 推后了，
-        -- 而 DB 的 planned_end_time 不回写，扫描器仍会扫到它 —— 所以这里必须回带 endMillis，
-        -- 让调用方知道"它不是没扫到，是真的还没到"。
+        -- 还没到期：首手窗口未到，或最后一手出价重置的 10 秒周期未走完。
+        -- 调度器扫的是全部竞拍中拍品（DB 的 planned_end_time 不再与真实结束时刻对齐），
+        -- 所以这里必须回带 endMillis，让调用方知道"它不是没扫到，是真的还没到"。
         return { SETTLE_NOT_DUE, endMillis }
     end
 
@@ -214,6 +205,7 @@ local function settle(keys, args)
     local topUserId        = redis.call('HGET', key, 'topUserId') or ''
     local count            = tonumber(redis.call('HGET', key, 'count')) or 0
     local topBidTimeMillis = tonumber(redis.call('HGET', key, 'topBidTimeMillis')) or 0
+    -- 新规则（2-1）取消了顺延，extend_count 恒为 0；返回位保留，避免 Java 侧解析契约跟着改。
     local extendCount      = tonumber(redis.call('HGET', key, 'extendCount')) or 0
 
     -- 冻结：删掉热态键。判定与冻结在同一个原子操作里，中间没有任何窗口。

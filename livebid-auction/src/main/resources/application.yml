@@ -1,0 +1,30 @@
+# 竞拍服务（端口 8083）—— 拍品管理、出价、延时落锤；网关把 /v3/api-docs 路由到本服务
+server:
+  port: 8083
+
+spring:
+  application:
+    name: livebid-auction
+  config:
+    import: classpath:livebid-shared.yml
+
+# 竞拍规则与延时落锤（三段时间全部由平台配置决定，不随商品、不接受调用方传参）
+auction:
+  rule:
+    # 首手窗口：开拍后这么久内无人出价 → 到期流拍
+    first-bid-window: 30s
+    # 静默窗口：每手有效出价后等待加价的时间（期间加价会再次重置）
+    quiet-window: 5s
+    # 确认窗口：静默期满无人加价后的成交倒计时长度（最后一手 + 静默 + 确认 = 成交）
+    confirm-window: 5s
+
+  # 延时落锤
+  settle:
+    # 扫描间隔（毫秒）：同时用作首轮延迟（等 Lua 函数库在 ApplicationReadyEvent 由 BidFunctionLoader 加载）。
+    # ★ 刻意用毫秒数而不是 Duration：@Scheduled fixedDelayString 只认纯毫秒数或 ISO-8601（PT1S），
+    #   写成 "1s" 会在启动时抛 NumberFormatException。
+    scan-interval-ms: 1000
+    # 单轮最多处理几件（2-1 起每轮扫全部竞拍中拍品，是否到期由 Lua 按 endMillis 判定）
+    batch-size: 100
+    # 落锤后排名 ZSet 的保留时长（前端还要展示最终榜单，但永久保留是线性增长的内存泄漏）
+    rank-ttl: 1h

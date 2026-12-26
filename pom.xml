@@ -17,18 +17,30 @@
     <packaging>pom</packaging>
 
     <name>livebid</name>
-    <description>直播竞拍系统 · 模块化单体</description>
+    <description>直播竞拍系统 · 微服务架构（阶段4）</description>
 
-    <!-- 列出顺序不重要：Maven 的 Reactor 会按模块间依赖关系自动排出真实构建次序 -->
+    <!--
+      列出顺序不重要：Maven 的 Reactor 会按模块间依赖关系自动排出真实构建次序。
+      阶段4 把原 livebid-app 拆成 8 个可独立启动的服务（user/room/auction/order/notify/platform/file/gateway），
+      并抽出 5 个共享库：auth（JWT）、web-support（Web 公共支撑+共享配置）、remote（OpenFeign）、
+      mq（RocketMQ）、migration（Flyway 脚本，仅资源）。
+    -->
     <modules>
         <module>livebid-common</module>
         <module>livebid-api</module>
+        <module>livebid-auth</module>
+        <module>livebid-web-support</module>
+        <module>livebid-remote</module>
+        <module>livebid-mq</module>
+        <module>livebid-migration</module>
         <module>livebid-user</module>
         <module>livebid-room</module>
         <module>livebid-auction</module>
         <module>livebid-order</module>
         <module>livebid-notify</module>
-        <module>livebid-app</module>
+        <module>livebid-platform</module>
+        <module>livebid-file</module>
+        <module>livebid-gateway</module>
     </modules>
 
     <properties>
@@ -57,6 +69,19 @@
           不存在 springdoc 那种「按 Boot minor 线配对」的约束，取最新正式版即可。
         -->
         <jjwt.version>0.13.0</jjwt.version>
+        <!--
+          Spring Cloud 2025.1.x 对应 Spring Boot 4.0.x（官方兼容矩阵）。
+          2025.1.6 是该线最新 patch：Gateway 5.0.6、OpenFeign 5.0.4、LoadBalancer 与 Commons 同线。
+        -->
+        <spring-cloud.version>2025.1.6</spring-cloud.version>
+        <!-- Spring Cloud Alibaba 2025.1.0.0：对应 Spring Cloud 2025.1.x，内置 nacos-client 3.1.1（与本机 Nacos v3.1.1 服务端配套） -->
+        <spring-cloud-alibaba.version>2025.1.0.0</spring-cloud-alibaba.version>
+        <!--
+          平台同步事件走 RocketMQ 原生客户端（不引 spring-cloud-stream-rocketmq，链路更短可控）。
+          版本与基础设施容器（apache/rocketmq:5.3.3）保持一致。
+          SCA BOM 里对 rocketmq 的托管值是 5.3.1，所以这里显式锁定覆盖它。
+        -->
+        <rocketmq-client.version>5.3.3</rocketmq-client.version>
     </properties>
 
     <!--
@@ -66,6 +91,30 @@
     -->
     <dependencyManagement>
         <dependencies>
+            <!-- ===== BOM 导入（只锁版本，不引入依赖）=====
+                 两个 BOM 放最前面：它们托管的版本会被下方显式条目覆盖（显式声明优先于 import）。 -->
+            <dependency>
+                <groupId>org.springframework.cloud</groupId>
+                <artifactId>spring-cloud-dependencies</artifactId>
+                <version>${spring-cloud.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>com.alibaba.cloud</groupId>
+                <artifactId>spring-cloud-alibaba-dependencies</artifactId>
+                <version>${spring-cloud-alibaba.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+
+            <!-- RocketMQ 原生客户端：显式锁 5.3.3，覆盖 SCA BOM 里的 5.3.1 -->
+            <dependency>
+                <groupId>org.apache.rocketmq</groupId>
+                <artifactId>rocketmq-client</artifactId>
+                <version>${rocketmq-client.version}</version>
+            </dependency>
+
             <dependency>
                 <groupId>org.mybatis.spring.boot</groupId>
                 <artifactId>mybatis-spring-boot-starter</artifactId>
@@ -185,6 +234,37 @@
             <dependency>
                 <groupId>com.chaos</groupId>
                 <artifactId>livebid-notify</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-platform</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <!-- 阶段4 新增共享库（可被其他模块依赖；file/gateway 是启动服务，不进本清单） -->
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-auth</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-web-support</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-remote</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-mq</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.chaos</groupId>
+                <artifactId>livebid-migration</artifactId>
                 <version>${project.version}</version>
             </dependency>
         </dependencies>

@@ -40,21 +40,20 @@ public class BidHotStateStore {
     }
 
     /**
-     * 开拍时播种一件拍品的竞拍热态：price/step 单位分、endMillis 为计划结束时刻（DB 权威）、count=0。
+     * 开拍时播种一件拍品的竞拍热态（2-1 新规则）：price/step 单位分、endMillis 为首手窗口截止时刻、
+     * count=0，以及静默/确认两段规则时长（出价后每手重置结束时刻的模型靠它们计算）。
      * <p>
      * 先 DEL 再 HMSET：开播是"从干净状态起算"，若上次异常残留了同键（例如未落锤就重启），
      * 直接覆盖字段会留下脏的 topUserId 等旧值。DEL + HMSET 保证热态只反映本次开播。
      * <p>
-     * 【防绝杀参数为何在这里播种（b6）】
-     * Lua 只能读 Redis、读不到应用配置；且顺延规则与加价校验一样属于"平台规则"，
-     * 绝不能由调用方传入——能传就能无限续命。所以开拍时把 protectMillis 与
-     * maxEndMillis（= endMillis + 最大顺延）一次性写进热态，Lua 自己读。
-     * protectMillis 传 0 即关闭顺延。
+     * 【规则时长为何在这里播种（2-1）】
+     * Lua 只能读 Redis、读不到应用配置；且静默/确认时长与加价校验一样属于"平台规则"，
+     * 绝不能由调用方传入——能传就能无限续命。所以开拍时一次性写进热态，Lua 自己读。
      * <p>
      * 失败只告警不抛：调用方（开拍）的 DB 事务已提交，播种失败靠流水重放补偿（见类注释）。
      */
     public void seed(Long goodsId, long startPriceFen, long stepPriceFen, long endMillis,
-                     long protectMillis, long maxEndMillis) {
+                     long quietMillis, long confirmMillis) {
         byte[] key = utf8(BidRedisKeys.goodsState(goodsId));
         byte[] rankKey = utf8(BidRedisKeys.rankKey(goodsId));
         try {
@@ -69,20 +68,52 @@ public class BidHotStateStore {
                 state.put(utf8(BidRedisKeys.FIELD_STEP), utf8(Long.toString(stepPriceFen)));
                 state.put(utf8(BidRedisKeys.FIELD_END_MILLIS), utf8(Long.toString(endMillis)));
                 state.put(utf8(BidRedisKeys.FIELD_COUNT), utf8("0"));
-                state.put(utf8(BidRedisKeys.FIELD_PROTECT_MILLIS), utf8(Long.toString(protectMillis)));
-                state.put(utf8(BidRedisKeys.FIELD_MAX_END_MILLIS), utf8(Long.toString(maxEndMillis)));
-                // 显式写 0 而不是靠 Lua 的 HINCRBY 从零起算：热态里"有这个字段"与"没这个字段"
-                // 是两件事 —— 后者意味着这个热态是旧版本播种的，落锤时会被当成"字段残缺"。
-                state.put(utf8(BidRedisKeys.FIELD_EXTEND_COUNT), utf8("0"));
+                state.put(utf8(BidRedisKeys.FIELD_QUIET_MILLIS), utf8(Long.toString(quietMillis)));
+                state.put(utf8(BidRedisKeys.FIELD_CONFIRM_MILLIS), utf8(Long.toString(confirmMillis)));
                 cmd.hmset(key, state);
                 return null;
             });
-            log.info("竞拍热态已播种 goodsId={}, 起拍={}分, 步长={}分, 截止epochMillis={}, 保护窗口={}ms, 顺延封顶={}",
-                    goodsId, startPriceFen, stepPriceFen, endMillis, protectMillis, maxEndMillis);
+            log.info("竞拍热态已播种 goodsId={}, 起拍={}分, 步长={}分, 首手截止epochMillis={}, 静默窗口={}ms, 确认窗口={}ms",
+                    goodsId, startPriceFen, stepPriceFen, endMillis, quietMillis, confirmMillis);
         } catch (Exception e) {
             log.error("竞拍热态播种失败 goodsId={}，该拍品暂不可出价（热态可由 bid_record 重放重建）：{}",
                     goodsId, e.getMessage());
         }
+    }
+
+    /**
+     * 读取一件拍品的竞拍热态快照（2-1）：{@code GET /goods/{id}/live} 的数据源。
+     * 热态不存在（未开拍 / 已落锤）或字段残缺（旧规则播种）返回 null。
+     * <p>
+     * 【为什么用 HGETALL 整取而不是字段逐个 HGET】
+     * 逐个 HGET 之间会被别的出价插队，拼出的"价格是新的、结束时刻是旧的"快照没有意义；
+     * HGETALL 在单条命令内原子返回整组字段，与出价/落锤的整组语义一致。
+     */
+    public GoodsHotSnapshot snapshot(Long goodsId) {
+        Map<Object, Object> raw = stringRedisTemplate.opsForHash().entries(BidRedisKeys.goodsState(goodsId));
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        Long price = parseLong(raw.get(BidRedisKeys.FIELD_PRICE));
+        Long step = parseLong(raw.get(BidRedisKeys.FIELD_STEP));
+        Long end = parseLong(raw.get(BidRedisKeys.FIELD_END_MILLIS));
+        Long quiet = parseLong(raw.get(BidRedisKeys.FIELD_QUIET_MILLIS));
+        Long confirm = parseLong(raw.get(BidRedisKeys.FIELD_CONFIRM_MILLIS));
+        if (price == null || step == null || end == null || quiet == null || confirm == null) {
+            return null;
+        }
+        Long count = parseLong(raw.get(BidRedisKeys.FIELD_COUNT));
+        Long topUserId = parseLong(raw.get(BidRedisKeys.FIELD_TOP_USER_ID));
+        return new GoodsHotSnapshot(price, step, end, count == null ? 0 : count.intValue(),
+                topUserId, quiet, confirm);
+    }
+
+    private static Long parseLong(Object o) {
+        if (o == null) {
+            return null;
+        }
+        String s = o.toString();
+        return s.isEmpty() ? null : Long.valueOf(s);
     }
 
     /**

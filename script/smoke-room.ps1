@@ -9,6 +9,8 @@
 #   详情公开读（匿名 200），不存在的房间号 404/40401；
 #   状态机 0→1→2 单向：重复开播 40901、已结束 40902、未开播下播 40903；
 #   开播只认主播本人（运营也 403），下播运营可强制（用户拍板的审核权）；
+#   2-3 流地址：创建时注入 streamUrl 必须被忽略；开播写入
+#   {webrtcBaseUrl}/{roomCode}，下播与运营强制下播都要清空（防旧地址残留连上别人的流）；
 #   r3 广场分页：status 筛选、在线人数降序（改库模拟 Redis 回写）、
 #   翻页 total/pages 一致、非法 status=9 与 pageSize=1000 都 400；
 #   r4 跨域契约：往不存在的房间挂拍品 400/40001，真实房间可挂
@@ -56,6 +58,16 @@ function Invoke-MySql([string]$sql) {
     $ErrorActionPreference = $prevEap
 }
 
+# 返回单个标量（-N 去表头，concat 成单列避开 tab 解析）
+function Get-MySqlScalar([string]$sql) {
+    $q = @('--default-character-set=utf8mb4', '-N', '-h', '127.0.0.1', '-P', '3306',
+        ('-u' + $env:DB_USERNAME), ('--password=' + $env:DB_PASSWORD), 'live_bid', '-e', $sql)
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $out = & $mysql @q 2>$null
+    $ErrorActionPreference = $prevEap
+    return ([string]($out | Where-Object { $_ -match '\S' } | Select-Object -First 1)).Trim()
+}
+
 # 注册（重跑返回重复码，忽略）→ 改库授权 → 登录领令牌
 function New-Account([string]$username, [int]$role) {
     $cred = @{ username = $username; nickname = $username; password = 'pass1234' }
@@ -93,6 +105,7 @@ Report '匿名查不存在房间返回404' ($r.Status -eq 404 -and $r.Json.code 
 $body = [ordered]@{ roomTitle = '冒烟直播间A'; coverImg = 'http://img.example/a.png' }
 $body.anchorId = 999999   # 故意注入：试图把主播写成别人
 $body.status   = 1        # 故意注入：试图凭空造一个"直播中"
+$body.streamUrl = 'http://evil.example/fake'   # 故意注入：2-3 流地址只能平台开播时分配
 $r = Invoke-Case POST "$root/rooms" $body $Anchor.Token
 $code1 = $r.Json.data
 Report '商家创建房间成功' ($r.Status -eq 200 -and $r.Json.code -eq 20000 -and $code1) "roomCode=$code1"
@@ -105,6 +118,7 @@ Report '房间号不含易混字符0O1I' ($code1 -cmatch '^[2-9A-HJ-NP-Z]{8}$') 
 $d = Invoke-Case GET "$root/rooms/$code1" $null $null
 Report 'anchorId 取自令牌而非请求体' ($d.Json.data.anchorId -eq $Anchor.UserId) "body 塞 999999，落库 anchorId=$($d.Json.data.anchorId)，令牌 userId=$($Anchor.UserId)"
 Report 'status 注入被忽略（新房间未开播）' ($d.Json.data.status -eq 0) "status=$($d.Json.data.status)"
+Report 'streamUrl 注入被忽略（新建房间无流地址）' ($null -eq $d.Json.data.streamUrl) "streamUrl=$($d.Json.data.streamUrl)"
 Report '标题与封面如实落库' ($d.Json.data.roomTitle -eq '冒烟直播间A' -and $d.Json.data.coverImg -eq 'http://img.example/a.png') "roomTitle=$($d.Json.data.roomTitle)"
 
 # ---- 4 房间号不重复：连开两个 ------------------------------------------------
@@ -140,12 +154,14 @@ $r = Invoke-Case POST "$root/rooms/$code1/start" $null $Anchor.Token
 Report '主播开播成功' ($r.Status -eq 200 -and $r.Json.code -eq 20000) "HTTP=$($r.Status)"
 $d = Invoke-Case GET "$root/rooms/$code1" $null $null
 Report '开播后 status=1 且 startTime 已写' ($d.Json.data.status -eq 1 -and $d.Json.data.startTime) "status=$($d.Json.data.status) startTime=$($d.Json.data.startTime)"
+Report '开播写入流地址 {webrtcBaseUrl}/{roomCode}' ($d.Json.data.streamUrl -eq "http://localhost:8889/$code1") "streamUrl=$($d.Json.data.streamUrl)"
 $r = Invoke-Case POST "$root/rooms/$code1/start" $null $Anchor.Token
 Report '重复开播返回409' ($r.Status -eq 409 -and $r.Json.code -eq 40901) "HTTP=$($r.Status) code=$($r.Json.code)"
 $r = Invoke-Case POST "$root/rooms/$code1/stop" $null $Anchor.Token
 Report '主播下播成功' ($r.Status -eq 200 -and $r.Json.code -eq 20000) "HTTP=$($r.Status)"
 $d = Invoke-Case GET "$root/rooms/$code1" $null $null
 Report '下播后 status=2 且 endTime 已写' ($d.Json.data.status -eq 2 -and $d.Json.data.endTime) "status=$($d.Json.data.status) endTime=$($d.Json.data.endTime)"
+Report '下播清空流地址' ($null -eq $d.Json.data.streamUrl) "streamUrl=$($d.Json.data.streamUrl)"
 $r = Invoke-Case POST "$root/rooms/$code1/stop" $null $Anchor.Token
 Report '重复下播返回409' ($r.Status -eq 409 -and $r.Json.code -eq 40902) "HTTP=$($r.Status) code=$($r.Json.code)"
 $r = Invoke-Case POST "$root/rooms/$code1/start" $null $Anchor.Token
@@ -159,7 +175,7 @@ Report '主播开播code2成功' ($r.Status -eq 200) "HTTP=$($r.Status)"
 $r = Invoke-Case POST "$root/rooms/$code2/stop" $null $Op.Token
 Report '运营强制下播他人房间成功' ($r.Status -eq 200 -and $r.Json.code -eq 20000) "HTTP=$($r.Status)"
 $d = Invoke-Case GET "$root/rooms/$code2" $null $null
-Report '强制下播后 status=2' ($d.Json.data.status -eq 2) "status=$($d.Json.data.status)"
+Report '强制下播后 status=2 且流地址清空' ($d.Json.data.status -eq 2 -and $null -eq $d.Json.data.streamUrl) "status=$($d.Json.data.status) streamUrl=$($d.Json.data.streamUrl)"
 
 # ---- 9 r3 广场分页 ----------------------------------------------------------
 # 基线：此刻库内属于冒烟账号的房间恰为 code1(已结束) code2(已结束) code3(未开播)。
@@ -180,8 +196,11 @@ $gotCodes = @($r.Json.data.list | ForEach-Object { $_.roomCode })
 Report '广场只看直播中 total=3' ($r.Status -eq 200 -and $r.Json.data.total -eq 3) "total=$($r.Json.data.total)"
 Report '列表按在线人数降序' (($gotCodes -join ',') -eq ($expectOrder -join ',')) "实际=$($gotCodes -join ',') 预期=$($expectOrder -join ',')"
 
+# 房间表是全局的：其它冒烟/e2e 脚本留下的历史房间也会计入全量 total，
+# 所以期望值取库内总数动态对照（只验"不传 status 不筛状态"，不依赖脏数据量）。
+$allRooms = [int](Get-MySqlScalar 'select count(*) from live_room')
 $r = Invoke-Case GET "$root/rooms?pageNum=1&pageSize=20" $null $null
-Report '不传status查全部 total=6' ($r.Json.data.total -eq 6) "total=$($r.Json.data.total)"
+Report "不传status查全部 total=$allRooms（与库内总数一致）" ($r.Status -eq 200 -and $r.Json.data.total -eq $allRooms) "total=$($r.Json.data.total) 库内=$allRooms"
 
 $r = Invoke-Case GET "$root/rooms?status=1&pageNum=1&pageSize=2" $null $null
 Report '分页第1页：2条且pages=2' ($r.Json.data.list.Count -eq 2 -and $r.Json.data.total -eq 3 -and $r.Json.data.pages -eq 2) "条数=$($r.Json.data.list.Count) total=$($r.Json.data.total) pages=$($r.Json.data.pages)"
@@ -197,12 +216,12 @@ Report 'pageSize=1000返回400（DoS防线）' ($r.Status -eq 400 -and $r.Json.c
 # 本库刻意不建外键，参照完整性由应用层兜底：auction 经 RoomQueryApi 问 room 域
 # "这个 roomId 存在吗"。断言写在 room 的冒烟里，因为契约的实现方在这里 ——
 # 实现类若没被组件扫描装配上，auction 启动就会失败，这条则验证它真的在干活。
-$r = Invoke-Case POST "$root/goods" @{ roomId = 99999999; goodsName = '孤儿拍品'; startPrice = 100.00; stepPrice = 10.00; durationSeconds = 60 } $Anchor.Token
+$r = Invoke-Case POST "$root/goods" @{ roomId = 99999999; goodsName = '孤儿拍品'; startPrice = 100.00; stepPrice = 10.00 } $Anchor.Token
 Report '往不存在房间挂拍品被拒' ($r.Status -eq 400 -and $r.Json.code -eq 40001) "HTTP=$($r.Status) code=$($r.Json.code) msg=$($r.Json.msg)"
 # 正例：真实房间可挂。roomCode → 内部 roomId 走详情接口换取（对外契约里只有 roomCode）
 $d = Invoke-Case GET "$root/rooms/$code3" $null $null
 $realRoomId = $d.Json.data.roomId
-$r = Invoke-Case POST "$root/goods" @{ roomId = $realRoomId; goodsName = 'r4契约正例拍品'; startPrice = 100.00; stepPrice = 10.00; durationSeconds = 60 } $Anchor.Token
+$r = Invoke-Case POST "$root/goods" @{ roomId = $realRoomId; goodsName = 'r4契约正例拍品'; startPrice = 100.00; stepPrice = 10.00 } $Anchor.Token
 $gR4 = $r.Json.data
 Report '真实房间挂拍品成功' ($r.Status -eq 200 -and $r.Json.code -eq 20000 -and $gR4) "roomId=$realRoomId goodsId=$gR4"
 if ($gR4) { Invoke-Case DELETE "$root/goods/$gR4" $null $Anchor.Token | Out-Null }

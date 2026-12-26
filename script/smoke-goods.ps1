@@ -1,4 +1,4 @@
-﻿# ============================================================================
+# ============================================================================
 # 阶段0-2 冒烟测试：拍品 CRUD 五个接口
 #
 # 为什么写成脚本而不是手敲 curl：
@@ -87,9 +87,15 @@ function Invoke-ApiFail {
     } catch [System.Net.WebException] {
         $resp = $_.Exception.Response
         if ($null -eq $resp) { throw }
-        $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
-        $text = $reader.ReadToEnd()
-        $reader.Close()
+        # 阶段4 踩坑：PS 5.1 的 Invoke-WebRequest 对部分错误响应（如网关兜底 404 的
+        # Content-Length 响应）会预读并消费异常响应流，事后 GetResponseStream 读到 0 字节；
+        # 此时响应体在 ErrorDetails.Message 里。优先取它，为空（如 auction 的 chunked 响应）再回退读流。
+        $text = $_.ErrorDetails.Message
+        if ([string]::IsNullOrEmpty($text)) {
+            $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            $text = $reader.ReadToEnd()
+            $reader.Close()
+        }
         $body = $text | ConvertFrom-Json
         return [pscustomobject]@{
             Status = [int]$resp.StatusCode
@@ -162,7 +168,6 @@ $new = [ordered]@{
     startPrice      = 199.00
     stepPrice       = 50.00
     fixedPrice      = 2000.00
-    durationSeconds = 300
 }
 $r = Invoke-Api POST $base $new
 Show 'POST /goods  新增拍品' $r
@@ -198,7 +203,6 @@ $hostile = [ordered]@{
     goodsName       = '注入探测用拍品'
     startPrice      = 100.00
     stepPrice       = 10.00
-    durationSeconds = 60
     status          = 3
     currentPrice    = 0.01
     bidCount        = 999
@@ -248,7 +252,6 @@ $put = [ordered]@{
     startPrice      = 299.00
     stepPrice       = 100.00
     fixedPrice      = $null
-    durationSeconds = 600
     version         = $editable.data.version
 }
 $r = Invoke-Api PUT "$base/$goodsId" $put
@@ -313,18 +316,17 @@ Assert-Reject 'DELETE 第二次（拍品已不存在）' 404 40401 $again
 # 分清它们才能证明"校验责任划分"真的是按计划落地的，
 # 而不是所有东西都挤在一处、或两处重复写。
 foreach ($case in @(
-        @{ name = 'stepPrice=0（会导致任意加价恒合法）'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 0; durationSeconds = 60 } },
-        @{ name = 'fixedPrice < startPrice（跨字段规则）'; s = 400; c = 40001; body = @{ roomId = $roomId; sellerId = 1; goodsName = 'x'; startPrice = 100; stepPrice = 10; fixedPrice = 50; durationSeconds = 60 } },
-        @{ name = '超长名称（防静默截断）'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = ('A' * 200); startPrice = 10; stepPrice = 5; durationSeconds = 60 } },
-        @{ name = 'duration 超 4 小时'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 5; durationSeconds = 999999 } },
-        @{ name = '缺 roomId'; s = 400; c = 40000; body = @{ sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 5; durationSeconds = 60 } },
-        @{ name = 'goodsName 为空白字符串'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = '   '; startPrice = 10; stepPrice = 5; durationSeconds = 60 } },
-        @{ name = 'startPrice 传了非数字（JSON 解析失败）'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = 'x'; startPrice = 'abc'; stepPrice = 5; durationSeconds = 60 } },
+        @{ name = 'stepPrice=0（会导致任意加价恒合法）'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 0 } },
+        @{ name = 'fixedPrice < startPrice（跨字段规则）'; s = 400; c = 40001; body = @{ roomId = $roomId; sellerId = 1; goodsName = 'x'; startPrice = 100; stepPrice = 10; fixedPrice = 50 } },
+        @{ name = '超长名称（防静默截断）'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = ('A' * 200); startPrice = 10; stepPrice = 5 } },
+        @{ name = '缺 roomId'; s = 400; c = 40000; body = @{ sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 5 } },
+        @{ name = 'goodsName 为空白字符串'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = '   '; startPrice = 10; stepPrice = 5 } },
+        @{ name = 'startPrice 传了非数字（JSON 解析失败）'; s = 400; c = 40000; body = @{ roomId = $roomId; sellerId = 1; goodsName = 'x'; startPrice = 'abc'; stepPrice = 5 } },
         # 1-2/r4：参照完整性由应用层兜底（本库刻意不建外键）。
         # 期望 40001 而非 40000：它不是注解拦的格式错，是 service 里查库后的跨域业务校验。
         # 注意 validateCrossField 先于 validateRoomExists，所以本条其余字段必须全合法，
         # 否则会先撞上别的规则，断言就验不到"房间存在性"这一条了。
-        @{ name = 'roomId 指向不存在的房间（孤儿拍品，跨域校验）'; s = 400; c = 40001; body = @{ roomId = 99999999; sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 5; durationSeconds = 60 } }
+        @{ name = 'roomId 指向不存在的房间（孤儿拍品，跨域校验）'; s = 400; c = 40001; body = @{ roomId = 99999999; sellerId = 1; goodsName = 'x'; startPrice = 10; stepPrice = 5 } }
     )) {
     $actual = Invoke-ApiFail POST $base $case.body
     Assert-Reject $case.name $case.s $case.c $actual
@@ -356,7 +358,7 @@ foreach ($case in @(
 # ========== 8. 成功响应的结构也得钉住 ==========
 # 业务码从 200 改成了 20000，这是一次对前端不兼容的变更。
 # 不断言就会默默漂移；断言了，改动时必须主动来这里更新，形成一道确认仪式。
-$probe = Invoke-Api POST $base @{ roomId = $roomId; sellerId = 1; goodsName = '结构断言用'; startPrice = 10; stepPrice = 5; durationSeconds = 60 }
+$probe = Invoke-Api POST $base @{ roomId = $roomId; sellerId = 1; goodsName = '结构断言用'; startPrice = 10; stepPrice = 5 }
 if ($probe.code -ne 20000) { throw "成功响应的业务码应为 20000，实际=$($probe.code)" }
 if ($probe.msg -ne '操作成功') { throw "成功响应的文案应为'操作成功'，实际=$($probe.msg)（旧版拼错为 sucess）" }
 # 响应体的字段名必须恰好是 code / msg / data 三个。
@@ -382,7 +384,7 @@ $pageRoomCode = $pageRoomResp.data
 $pageRoom = (Invoke-Api GET "http://localhost:8080/rooms/$pageRoomCode").data.roomId
 $pageIds = @()
 foreach ($i in 1..5) {
-    $r = Invoke-Api POST $base @{ roomId = $pageRoom; sellerId = 1; goodsName = "分页样本-$i"; startPrice = 10; stepPrice = 5; durationSeconds = 60 }
+    $r = Invoke-Api POST $base @{ roomId = $pageRoom; sellerId = 1; goodsName = "分页样本-$i"; startPrice = 10; stepPrice = 5 }
     $pageIds += $r.data
 }
 

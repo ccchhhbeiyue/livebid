@@ -2,6 +2,7 @@ package com.chaos.livebid.auction.service;
 
 import com.chaos.livebid.auction.dto.BidRequest;
 import com.chaos.livebid.auction.dto.BidResultVO;
+import com.chaos.livebid.auction.dto.GoodsLiveVO;
 
 /**
  * 出价服务（b2 出价最小闭环）。
@@ -24,4 +25,15 @@ public interface BidService {
      * @return 出价后的当前最高价与累计出价次数
      */
     BidResultVO bid(Long goodsId, BidRequest request);
+
+    /**
+     * 查询一件拍品的竞拍热态快照（2-1）。
+     * <p>
+     * 只读 Redis 热态，不查 DB：未开拍/已落锤时热态键不存在，running=false。
+     * 中途进房/刷新的人靠它对齐当前价、领先者、结束时刻与阶段（首手窗口/静默期/确认期）。
+     *
+     * @param goodsId 拍品 ID
+     * @return 热态快照；热态不存在时 running=false，规则时长仍返回平台配置值
+     */
+    GoodsLiveVO live(Long goodsId);
 }

@@ -1,14 +1,16 @@
-# ============================================================================
+﻿# ============================================================================
 # 阶段1-6 d1 冒烟：落锤函数 settle 的 Lua 语义
 #
 # 直接用 redis-cli 调 FCALL，不经过应用 —— 自测（BidFunctionLoader）验的是
 # "应用 ↔ 函数库"链路，这里验的是 Lua 本身的语义，两边互为对照。
 #
-# 重点验四件事：
+# 重点验五件事：
 #   1. 三态：未到期 / 到期冻结 / 热态不存在；
 #   2. 冻结的原子性：到期那一刻热态键就没了，此后出价必然被拒（一货不卖两人）；
-#   3. 快照完整：价、人、次、最新出价时刻、顺延次数五项都在，且无人出价时返回空串而非 nil 截断；
-#   4. 顺延联动：顺延后此刻未到期，到期后快照里的顺延次数是 1。
+#   3. 快照完整：价、人、次、最新出价时刻、extendCount 五项都在（2-1 取消顺延后恒 0，
+#      热态里没播种也按缺省 0 兜底），且无人出价时返回空串而非 nil 截断；
+#   4. 每手重置：任意有效出价无条件把 endMillis 重置为 now + 静默 + 确认（替代原防绝杀顺延）；
+#   5. 旧热态拒出价：热态缺 quietMillis/confirmMillis（旧规则播种）时出价返回 STATUS_NOT_ALLOW。
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
@@ -53,9 +55,11 @@ Report '函数库 livebid 含 settle' ($fl -match 'settle') "命中=$($fl -match
 $key = 'bid:probe:goods:1'; $rankKey = 'bid:probe:rank:1'
 Invoke-Redis @('DEL', $key, $rankKey) | Out-Null
 $end = $now + 3600000
+# 新规则（2-1）热态字段：price/step/endMillis/count/topUserId/topBidTimeMillis/quietMillis/confirmMillis。
+# 这里刻意不播 extendCount：落锤快照的 extendCount 应走缺省兜底 0（见场景 2 断言）。
 Invoke-Redis @('HSET', $key, 'price', '10000', 'step', '1000', 'endMillis', "$end", 'count', '2',
-    'topUserId', '9001', 'topBidTimeMillis', "$now", 'extendCount', '0',
-    'protectMillis', '0', 'maxEndMillis', "$end") | Out-Null
+    'topUserId', '9001', 'topBidTimeMillis', "$now",
+    'quietMillis', '5000', 'confirmMillis', '5000') | Out-Null
 Invoke-Redis @('ZADD', $rankKey, '10000', '9001') | Out-Null
 
 $r = Invoke-Redis @('FCALL', 'settle', '2', $key, $rankKey, "$now", '3600')
@@ -72,7 +76,7 @@ Report '快照 成交价=10000 分' ($r[1] -eq '10000') "price=$($r[1])"
 Report '快照 最高出价人=9001' ($r[2] -eq '9001') "topUserId=$($r[2])"
 Report '快照 出价次数=2' ($r[3] -eq '2') "count=$($r[3])"
 Report '快照 最新出价时刻正确' ($r[4] -eq "$now") "topBidTime=$($r[4])"
-Report '快照 顺延次数=0' ($r[5] -eq '0') "extendCount=$($r[5])"
+Report '快照 extendCount=0（2-1 取消顺延恒 0；热态未播种也缺省兜底）' ($r[5] -eq '0') "extendCount=$($r[5])"
 $ex = (Invoke-Redis @('EXISTS', $key))[0]
 Report '到期即冻结（热态键已删）' ($ex -eq '0') "EXISTS=$ex"
 $ttl = (Invoke-Redis @('TTL', $rankKey))[0]
@@ -92,7 +96,7 @@ Report '冻结后出价被拒 STATUS_NOT_ALLOW(1)' ($r.Count -ge 1 -and $r[0] -e
 $key2 = 'bid:probe:goods:2'; $rankKey2 = 'bid:probe:rank:2'
 Invoke-Redis @('DEL', $key2, $rankKey2) | Out-Null
 Invoke-Redis @('HSET', $key2, 'price', '10000', 'step', '1000', 'endMillis', "$past",
-    'count', '0', 'extendCount', '0') | Out-Null
+    'count', '0', 'quietMillis', '5000', 'confirmMillis', '5000') | Out-Null
 $r = Invoke-Redis @('FCALL', 'settle', '2', $key2, $rankKey2, "$now", '0')
 Report '无人出价也返回 SETTLE_OK' ($r.Count -ge 6 -and $r[0] -eq '20') "返回=$($r -join ',')"
 Report '无人出价时 topUserId 是空串' ($r[2] -eq '') "topUserId=[$($r[2])]"
@@ -108,7 +112,8 @@ Report '无人出价时不存在排名键（TTL=-2）' ($ttl2 -eq '-2') "TTL=$tt
 $key5 = 'bid:probe:goods:5'; $rankKey5 = 'bid:probe:rank:5'
 Invoke-Redis @('DEL', $key5, $rankKey5) | Out-Null
 Invoke-Redis @('HSET', $key5, 'price', '10000', 'step', '1000', 'endMillis', "$past",
-    'count', '1', 'topUserId', '9001', 'topBidTimeMillis', "$now", 'extendCount', '0') | Out-Null
+    'count', '1', 'topUserId', '9001', 'topBidTimeMillis', "$now",
+    'quietMillis', '5000', 'confirmMillis', '5000') | Out-Null
 Invoke-Redis @('ZADD', $rankKey5, '10000', '9001') | Out-Null
 $r = Invoke-Redis @('FCALL', 'settle', '2', $key5, $rankKey5, "$now", '0')
 $ttl5 = (Invoke-Redis @('TTL', $rankKey5))[0]
@@ -126,31 +131,48 @@ Report 'endMillis 缺失返回 NOT_FOUND(22)' ($r.Count -ge 1 -and $r[0] -eq '22
 $ex3 = (Invoke-Redis @('EXISTS', $key3))[0]
 Report '字段残缺时不动热态键（留给 bid_record 兜底）' ($ex3 -eq '1') "EXISTS=$ex3"
 
-# ---- 7 顺延联动：未到期 → 到期，快照带出顺延次数 -----------------------------
+# ---- 6b 旧规则热态缺 quietMillis/confirmMillis：出价必须被拒 -----------------
+# 2-1 上线前播种的热态（只有 price/step/endMillis/count）没有两段时长字段。
+# 此时若拿缺省值硬算，会给出一个错误的结束时刻；按"不处于竞拍"拒绝，
+# 让该拍品按既有 endMillis 由落锤扫描正常收尾。
+$key6 = 'bid:probe:goods:6'; $rankKey6 = 'bid:probe:rank:6'
+Invoke-Redis @('DEL', $key6, $rankKey6) | Out-Null
+Invoke-Redis @('HSET', $key6, 'price', '10000', 'step', '1000', 'endMillis', "$($now + 60000)", 'count', '0') | Out-Null
+$r = Invoke-Redis @('FCALL', 'bid', '2', $key6, $rankKey6, '11000', '9001', "$now")
+Report '缺规则时长的旧热态出价被拒 STATUS_NOT_ALLOW(1)' ($r.Count -ge 1 -and $r[0] -eq '1') "返回=$($r -join ',')"
+$ex6 = (Invoke-Redis @('EXISTS', $key6))[0]
+$price6 = (Invoke-Redis @('HGET', $key6, 'price'))[0]
+Report '被拒后热态不被改动（价格仍是 10000）' ($ex6 -eq '1' -and $price6 -eq '10000') "EXISTS=$ex6 price=$price6"
+# 补齐两段时长后同一笔出价立刻可接受 —— 证明刚才的拒绝确实源于缺字段，
+# 而不是价格不足或时间窗口过期。
+Invoke-Redis @('HSET', $key6, 'quietMillis', '5000', 'confirmMillis', '5000') | Out-Null
+$r = Invoke-Redis @('FCALL', 'bid', '2', $key6, $rankKey6, '11000', '9001', "$now")
+Report '补齐两段时长后出价恢复可接受' ($r.Count -ge 8 -and $r[0] -eq '0') "返回=$($r -join ',')"
+
+# ---- 7 每手重置：无条件把结束时刻重置为 now + 静默 + 确认 --------------------
 $key4 = 'bid:probe:goods:4'; $rankKey4 = 'bid:probe:rank:4'
 Invoke-Redis @('DEL', $key4, $rankKey4) | Out-Null
-$end4 = $now + 5000          # 5 秒后结束
-$max4 = $now + 600000        # 顺延封顶 10 分钟后
+$end4 = $now + 3000          # 原结束时刻：3 秒后
 Invoke-Redis @('HSET', $key4, 'price', '10000', 'step', '1000', 'endMillis', "$end4", 'count', '0',
-    'extendCount', '0', 'protectMillis', '15000', 'maxEndMillis', "$max4") | Out-Null
+    'quietMillis', '5000', 'confirmMillis', '5000') | Out-Null
 $r = Invoke-Redis @('FCALL', 'bid', '2', $key4, $rankKey4, '11000', '9001', "$now")
-Report '临近结束的出价被接受' ($r.Count -ge 1 -and $r[0] -eq '0') "返回=$($r -join ',')"
-$ext = (Invoke-Redis @('HGET', $key4, 'extendCount'))[0]
-Report '顺延生效后 extendCount=1' ($ext -eq '1') "extendCount=$ext"
+$endExpected = $now + 5000 + 5000
+Report '首手出价被接受' ($r.Count -ge 8 -and $r[0] -eq '0') "返回=$($r -join ',')"
+Report '返回值带出重置后的结束时刻（now+静默+确认）' ($r[5] -eq "$endExpected") "返回=$($r[5]) 预期=$endExpected"
 $newEnd = (Invoke-Redis @('HGET', $key4, 'endMillis'))[0]
-Report '结束时刻确实被推后' ([long]$newEnd -gt [long]$end4) "原=$end4 现=$newEnd"
+Report '热态 endMillis 精确等于 now+10000（无条件重置，非顺延）' ($newEnd -eq "$endExpected") "原=$end4 现=$newEnd"
 
 $r = Invoke-Redis @('FCALL', 'settle', '2', $key4, $rankKey4, "$now", '3600')
-Report '顺延后此刻未到期 → NOT_DUE' ($r.Count -ge 2 -and $r[0] -eq '21') "返回=$($r -join ',')"
-Report 'NOT_DUE 回带的是顺延后的 endMillis' ($r[1] -eq $newEnd) "回带=$($r[1]) 热态=$newEnd"
+Report '重置后此刻未到期 → NOT_DUE' ($r.Count -ge 2 -and $r[0] -eq '21') "返回=$($r -join ',')"
+Report 'NOT_DUE 回带的是重置后的 endMillis' ($r[1] -eq $newEnd) "回带=$($r[1]) 热态=$newEnd"
 
 # 边界：判定时刻恰好等于 endMillis 也算到期（落锤 >=，出价 >，两者互补）
 $r = Invoke-Redis @('FCALL', 'settle', '2', $key4, $rankKey4, "$newEnd", '3600')
 Report '判定时刻 == endMillis 即到期（与出价的 > 互补）' ($r.Count -ge 6 -and $r[0] -eq '20') "返回=$($r -join ',')"
-Report '快照带出顺延次数=1' ($r[5] -eq '1') "extendCount=$($r[5])"
+Report '快照 extendCount=0（2-1 取消顺延恒 0）' ($r[5] -eq '0') "extendCount=$($r[5])"
 
 # ---- 清理 --------------------------------------------------------------------
-foreach ($k in @($key, $rankKey, $key2, $rankKey2, $key3, $rankKey3, $key4, $rankKey4, $key5, $rankKey5)) {
+foreach ($k in @($key, $rankKey, $key2, $rankKey2, $key3, $rankKey3, $key4, $rankKey4, $key5, $rankKey5, $key6, $rankKey6)) {
     Invoke-Redis @('DEL', $k) | Out-Null
 }
 

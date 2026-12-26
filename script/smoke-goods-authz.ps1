@@ -66,7 +66,7 @@ function New-Account([string]$username, [int]$role) {
 }
 
 function New-GoodsBody([string]$name) {
-    return [ordered]@{ roomId = $room; goodsName = $name; startPrice = 100.00; stepPrice = 10.00; durationSeconds = 60 }
+    return [ordered]@{ roomId = $room; goodsName = $name; startPrice = 100.00; stepPrice = 10.00 }
 }
 
 # ---- 准备：四个账号 ---------------------------------------------------------
@@ -96,7 +96,7 @@ if (-not $g1) { throw '新增未返回 goodsId，后续用例无法继续' }
 $d = Invoke-Case GET "$root/goods/$g1" $null $null
 Report 'sellerId 取自令牌而非请求体' ($d.Json.data.sellerId -eq $A.UserId) "body 塞 999999，落库 sellerId=$($d.Json.data.sellerId)，令牌 userId=$($A.UserId)"
 $ver = $d.Json.data.version
-$put = [ordered]@{ roomId = $room; goodsName = '改过的标题'; startPrice = 100.00; stepPrice = 10.00; durationSeconds = 60; version = $ver }
+$put = [ordered]@{ roomId = $room; goodsName = '改过的标题'; startPrice = 100.00; stepPrice = 10.00; version = $ver }
 
 # ---- 2 观众禁写：增删改一律 403/40300 ---------------------------------------
 $r = Invoke-Case POST "$root/goods" (New-GoodsBody '观众试图新增') $Aud.Token

@@ -79,7 +79,8 @@ foreach ($c in $badCases) {
 }
 
 # ---- 5 文档自动收录新接口与约束 -----------------------------------------------
-$rd = Invoke-Api -Method GET -Url "$Base/v3/api-docs"
+# 阶段4：网关的 /v3/api-docs 路由给 livebid-auction；user 的文档端点挂在 /users/v3/api-docs
+$rd = Invoke-Api -Method GET -Url "$Base/users/v3/api-docs"
 $schema = $rd.json.components.schemas.UserRegisterRequest
 $reqJoined = ($schema.required -join ',')
 $docOk = ($rd.code -eq 200) -and ($rd.json.paths.'/users') -and ($schema) `

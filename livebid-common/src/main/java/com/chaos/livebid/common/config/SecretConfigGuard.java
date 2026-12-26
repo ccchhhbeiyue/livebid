@@ -82,6 +82,13 @@ public class SecretConfigGuard {
 
     @PostConstruct
     void validate() {
+        // 阶段4 微服务化后：并非每个服务都连数据库（网关不引共享配置，notify/platform/file 也不引 JDBC）。
+        // 未声明 spring.datasource.url 的服务直接跳过 —— 本守卫只负责「连库的服务不许缺账密」，
+        // 而不是要求每个进程都必须带 DB 凭证（否则网关启动会被误杀）。
+        if (!environment.containsProperty("spring.datasource.url")) {
+            log.debug("未配置 spring.datasource.url，跳过敏感配置检查");
+            return;
+        }
         for (RequiredProperty required : REQUIRED_PROPERTIES) {
             String value;
             try {

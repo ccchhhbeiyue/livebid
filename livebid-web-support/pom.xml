@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.chaos</groupId>
+        <artifactId>livebid</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>livebid-web-support</artifactId>
+    <name>livebid-web-support</name>
+    <description>Web 公共支撑：全局异常处理、登录人请求头解析、内部调用令牌校验、共享配置与日志配置</description>
+
+    <!--
+      阶段4 从 livebid-app 抽出的 Servlet Web 公共支撑层，所有业务服务（user/room/auction/order/notify/platform/file）依赖它，
+      网关不依赖（网关是 WebFlux，classpath 里出现 spring-webmvc 会被 Spring Cloud Gateway 拒绝启动）。
+      【资源】同时承载 livebid-shared.yml 与 logback-spring.xml —— 各服务 `spring.config.import` 后即得公共配置。
+    -->
+    <dependencies>
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-common</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-api</artifactId>
+        </dependency>
+
+        <!-- LoginUser / CurrentUserApiImpl / UserHeaderFilter 与 auth 的对接口 -->
+        <dependency>
+            <groupId>com.chaos</groupId>
+            <artifactId>livebid-auth</artifactId>
+        </dependency>
+
+        <!-- @RestControllerAdvice / ResponseEntity / NoResourceFoundException / OncePerRequestFilter 等 -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-webmvc</artifactId>
+        </dependency>
+
+        <!-- @ConfigurationProperties（内部令牌等配置绑定） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot</artifactId>
+        </dependency>
+
+        <!-- 过滤器签名里的 HttpServletRequest / HttpServletResponse；运行期由各服务的 Tomcat 提供 -->
+        <dependency>
+            <groupId>jakarta.servlet</groupId>
+            <artifactId>jakarta.servlet-api</artifactId>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- GlobalExceptionHandler 引用的 ConstraintViolation 类型 -->
+        <dependency>
+            <groupId>jakarta.validation</groupId>
+            <artifactId>jakarta.validation-api</artifactId>
+        </dependency>
+
+        <!-- InternalTokenFilter 拒绝时写统一 Result JSON（Jackson 3，运行期由各服务 starter 提供） -->
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+</project>

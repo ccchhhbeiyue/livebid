@@ -16,9 +16,9 @@
       3. 覆盖索引失效 —— 这是本系统最需要提防的一条，见 selectPage 下方注释。
     -->
     <sql id="baseColumns">
-        goods_id, room_id, seller_id, goods_name, goods_img, status,
+        goods_id, room_id, seller_id, goods_name, goods_img, goods_video, status,
         start_price, step_price, fixed_price, current_price,
-        top_user_id, top_bid_time, bid_count, duration_seconds,
+        top_user_id, top_bid_time, bid_count,
         planned_start_time, planned_end_time, actual_start_time, actual_end_time,
         extend_count, version, create_time, update_time
     </sql>
@@ -53,15 +53,16 @@
       UPDATE 的场景，已由 updateEditableBySeller 与详情/列表两套列清单体现。
 
       current_price 必须显式插（该列 NOT NULL 且无默认值），值由 service 层设为 start_price。
+
+      2-1 起不再插 duration_seconds：商品不再自带竞拍时长（规则由平台配置决定），
+      该列仅因数据库不新增迁移而保留（NOT NULL DEFAULT 300），应用层不读不写。
     -->
     <insert id="insert" parameterType="com.chaos.livebid.auction.entity.AuctionGoods"
             useGeneratedKeys="true" keyProperty="goodsId">
-        INSERT INTO auction_goods (room_id, seller_id, goods_name, goods_img, detail, status,
-                                   start_price, step_price, fixed_price, current_price,
-                                   duration_seconds)
-        VALUES (#{roomId}, #{sellerId}, #{goodsName}, #{goodsImg}, #{detail}, #{status},
-                #{startPrice}, #{stepPrice}, #{fixedPrice}, #{currentPrice},
-                #{durationSeconds})
+        INSERT INTO auction_goods (room_id, seller_id, goods_name, goods_img, goods_video, detail, status,
+                                   start_price, step_price, fixed_price, current_price)
+        VALUES (#{roomId}, #{sellerId}, #{goodsName}, #{goodsImg}, #{goodsVideo}, #{detail}, #{status},
+                #{startPrice}, #{stepPrice}, #{fixedPrice}, #{currentPrice})
     </insert>
 
     <!--
@@ -116,11 +117,11 @@
         UPDATE auction_goods
         SET goods_name      = #{goodsName},
             goods_img       = #{goodsImg},
+            goods_video     = #{goodsVideo},
             detail          = #{detail},
             start_price     = #{startPrice},
             step_price      = #{stepPrice},
             fixed_price     = #{fixedPrice},
-            duration_seconds = #{durationSeconds},
             version         = version + 1
         WHERE goods_id = #{goodsId}
           AND seller_id = #{sellerId}
@@ -215,10 +216,13 @@
     </select>
 
     <!--
-      开拍（r5）：状态 0→1，一次性写全开拍时刻。
+      开拍（r5，2-1 规则重构）：状态 0→1，一次性写全开拍时刻。
       守卫（seller_id + status=0）写进 WHERE，判定与动作同处行锁临界区，并发双击只一个命中。
-      时间全用 NOW(3)：时钟权威只有一个，planned_end_time 由 duration_seconds 算出，
-      不在 Java 侧 now()（多实例时钟漂移会让同批数据排序错乱，理由见实体注释）。
+      时间全用 NOW(3)：时钟权威只有一个，不在 Java 侧 now()
+      （多实例时钟漂移会让同批数据排序错乱，理由见实体注释）。
+      planned_end_time 写入首手窗口截止（开拍 + auction.rule.first-bid-window，默认 30s）：
+      这么久无人出价即到期流拍；有人出价后真实结束时刻由 Redis 热态 endMillis 表达，
+      本列之后不再回写（退化为审计字段）。窗口秒数来自平台配置，不接受客户端传参。
       current_price 重置为 start_price：开拍是计价的权威起点。
       version 不动：开拍的并发守卫已由 status=0 承担，它不涉及"基于某版本读取后修改"的丢失更新语义。
     -->
@@ -228,7 +232,7 @@
             current_price      = start_price,
             planned_start_time = NOW(3),
             actual_start_time  = NOW(3),
-            planned_end_time   = DATE_ADD(NOW(3), INTERVAL duration_seconds SECOND)
+            planned_end_time   = DATE_ADD(NOW(3), INTERVAL #{windowSeconds} SECOND)
         WHERE goods_id = #{goodsId}
           AND seller_id = #{sellerId}
           AND status = 0
@@ -243,27 +247,29 @@
     </select>
 
     <!--
-      落锤候选（1-6）：status=1 且计划结束时刻已过。
+      落锤候选（1-6，2-1 改为扫全部竞拍中）：status=1 的所有拍品，不带时间条件。
 
-      【为什么用 DB 的 NOW(3) 而不是应用时钟】
-      planned_end_time 是开拍时由 DB 的 NOW(3) 写下的，与它比较用同一个时钟最自洽。
-      真正的"能不能冻结"由 Lua 用应用时钟判定（与出价同一时钟源），
-      两个时钟若有偏差，后果是"晚一点"而不是"漏"——扫到了但 Lua 说未到期，下一轮还扫得到。
+      【为什么删掉 planned_end_time <= NOW(3) —— 2-1 最关键的修正】
+      新规则下每手出价都把真实结束时刻重置为 now + quiet + confirm（约 10s），
+      往往早于开拍时写下的 planned_end_time（首手窗口 30s）。
+      若仍按 "planned_end_time <= NOW()" 捞候选，最后一手出价后真实已到期、
+      但 planned_end_time 仍在未来的拍品会被漏扫 —— 落锤迟到 20 秒以上。
+      到期判定权彻底交给 Lua（endMillis 在它手里），MySQL 只回答"谁还在竞拍中"。
+      未到期的每轮被扫到并回 NOT_DUE，直到真到期那一轮成功落锤，绝不漏锤。
 
-      【为什么 ORDER BY planned_end_time 而不是 planned_end_time DESC】
-      先到期的先处理：积压时让最早该落锤的先落锤，而不是每次都从最新的开始。
-      索引 idx_status_planned_end (status, planned_end_time) 已按该列有序，零 filesort。
+      【为什么 ORDER BY planned_end_time 保留】
+      等待最久的优先被处理：积压时让最早开拍的先落锤，语义仍是先来先落。
+      索引 idx_status_planned_end (status, planned_end_time) 的 status 前缀直接命中。
 
       【为什么必须带 LIMIT】
-      顺延中的拍品每轮都会命中本条件（顺延只改 Redis 的 endMillis，不回写本列），
-      没有 LIMIT 时积压会把整张表的竞拍中拍品拖进内存。
+      所有竞拍中的拍品每轮都会被扫到，没有 LIMIT 时积压会把整表拖进内存；
+      批量上限（settle.batch-size）须覆盖同时在竞拍中的实际规模。
     -->
-    <select id="selectDueForSettle" resultType="com.chaos.livebid.auction.entity.AuctionGoods">
+    <select id="selectBidding" resultType="com.chaos.livebid.auction.entity.AuctionGoods">
         SELECT
         <include refid="baseColumns"/>
         FROM auction_goods
         WHERE status = 1
-          AND planned_end_time &lt;= NOW(3)
         ORDER BY planned_end_time
         LIMIT #{limit}
     </select>

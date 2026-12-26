@@ -1,0 +1,62 @@
+# ============================================================================
+# livebid 自建直播流媒体服务器配置（阶段 2-3，MediaMTX v1.22.1）
+#
+# 【为什么只开 WebRTC】
+# A 方案只需要 WHIP（商家推流）与 WHEP（观众拉流）两个能力，都跑在 webrtc 的
+# 8889/tcp（HTTP 信令）+ 8189/udp（ICE 媒体）上。RTSP/RTMP/HLS/SRT/MoQ 全部关闭：
+# 少开一个监听就少一份攻击面，也不会和本机其它服务撞端口。
+#
+# 【为什么 ICE 只通告 127.0.0.1】
+# MediaMTX 跑在 Docker 容器里，webrtcIPsFromInterfaces 默认会把容器网桥 IP
+# （172.x.x.x）作为 ICE 候选发给浏览器，而宿主浏览器根本路由不到容器内网；
+# 关掉自动收集、改用 webrtcAdditionalHosts 显式通告 127.0.0.1，
+# 浏览器候选 127.0.0.1:8189 经宿主端口映射直达容器 UDP 8189。
+# 局域网/公网部署时改成宿主可达的 IP 或域名即可。
+#
+# 【鉴权说明】开发环境沿用 MediaMTX 默认的内部匿名策略（publish/read 匿名放行），
+# 容器端口也只绑定 127.0.0.1。上线前必须切到 HTTP/JWT 鉴权（见开发日志遗留项）。
+# ============================================================================
+
+logLevel: info
+logDestinations: [stdout]
+logStructured: false
+
+# 只保留 WebRTC 协议栈
+rtsp: false
+rtmp: false
+hls: false
+srt: false
+moq: false
+playback: false
+metrics: false
+pprof: false
+
+# 控制 API：开发期用于排障（查看活动 path / 推拉流状态），端口只映射到 127.0.0.1
+api: true
+apiAddress: :9997
+apiEncryption: false
+
+authMethod: internal
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+      - action: playback
+      - action: api
+
+# WebRTC：WHIP 推流入口 /<path>/whip，WHEP 拉流入口 /<path>/whep
+webrtc: true
+webrtcAddress: :8889
+webrtcEncryption: false
+webrtcAllowOrigins: ["*"]
+webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: ""
+webrtcIPsFromInterfaces: false
+webrtcAdditionalHosts: [127.0.0.1]
+
+# 任意路径按需创建（源固定为 publisher：谁推流谁提供画面）
+paths:
+  all_others:

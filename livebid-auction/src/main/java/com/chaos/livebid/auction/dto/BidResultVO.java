@@ -17,8 +17,8 @@ import java.time.LocalDateTime;
  *
  * @param currentPrice 出价后的当前最高价（元）
  * @param bidCount     累计有效出价次数
- * @param endTime      本次出价后的结束时刻。防绝杀顺延（b6）会改它，前端必须按它刷新倒计时；
- *                     未顺延时就是原结束时刻，前端拿到即可直接用，不必区分"有没有顺延"
+ * @param endTime      本次出价后的结束时刻（2-1 起每手有效出价重置为 now+静默+确认）。
+ *                     前端必须按它刷新倒计时（并据此推算确认期开始时刻 = endTime - confirmWindow）
  */
 public record BidResultVO(BigDecimal currentPrice,
                           Integer bidCount,

@@ -1,0 +1,14 @@
+# 通知服务（端口 8085）—— WebSocket 通道 + Redis Pub/Sub 扇出
+server:
+  port: 8085
+
+spring:
+  application:
+    name: livebid-notify
+  config:
+    import: classpath:livebid-shared.yml
+
+# 事件推送链路（阶段4 后生产端在 livebid-auction）：
+#   auction 出价/落锤 → RoomEventPublisherImpl 发 Redis Pub/Sub 到 livebid:events:room:{roomId}
+#   → 本服务 RoomEventSubscriber 订阅 → RoomWebSocketHandler 经 /ws/rooms/{roomId} 推给在线观众。
+# 本服务不连数据库、不引 JDBC。

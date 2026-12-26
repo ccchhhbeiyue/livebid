@@ -82,7 +82,7 @@ function BidWithReq($token, $goodsId, $price, $requestId) {
     return Invoke-Case POST "$root/goods/$goodsId/bid" $body $token
 }
 
-# ---- 准备：主播 + 观众A/B + 运营；房间 + g1(开拍)/g2(未开拍)；另一房间 + g3(1秒后过期) ----
+# ---- 准备：主播 + 观众A/B + 运营；房间 + g1(开拍)/g2(未开拍)；另一房间 + g3(白盒过期) ----
 $Anchor = New-Account 'smoke_rej_anchor' 1
 $AudA   = New-Account 'smoke_rej_auda'   0
 $AudB   = New-Account 'smoke_rej_audb'   0
@@ -92,8 +92,8 @@ $r = Invoke-Case POST "$root/rooms" @{ roomTitle = '被拒落库冒烟直播间'
 $roomCode = $r.Json.data
 if (-not $roomCode) { throw '建房失败，无法继续' }
 $roomId = (Invoke-Case GET "$root/rooms/$roomCode" $null $null).Json.data.roomId
-$g1 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '被拒冒烟拍品1'; startPrice = 100.00; stepPrice = 10.00; durationSeconds = 300 } $Anchor.Token).Json.data
-$g2 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '被拒冒烟拍品2'; startPrice = 200.00; stepPrice = 20.00; durationSeconds = 300 } $Anchor.Token).Json.data
+$g1 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '被拒冒烟拍品1'; startPrice = 100.00; stepPrice = 10.00 } $Anchor.Token).Json.data
+$g2 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId; goodsName = '被拒冒烟拍品2'; startPrice = 200.00; stepPrice = 20.00 } $Anchor.Token).Json.data
 if (-not $g1 -or -not $g2) { throw '挂拍品失败，无法继续' }
 Invoke-Case POST "$root/rooms/$roomCode/start" $null $Anchor.Token | Out-Null
 Invoke-Case POST "$root/goods/$g1/start" $null $Anchor.Token | Out-Null
@@ -101,10 +101,9 @@ Invoke-Case POST "$root/goods/$g1/start" $null $Anchor.Token | Out-Null
 $r = Invoke-Case POST "$root/rooms" @{ roomTitle = '被拒过期冒烟房间' } $Anchor.Token
 $roomCode2 = $r.Json.data
 $roomId2 = (Invoke-Case GET "$root/rooms/$roomCode2" $null $null).Json.data.roomId
-$g3 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId2; goodsName = '被拒过期拍品'; startPrice = 50.00; stepPrice = 5.00; durationSeconds = 1 } $Anchor.Token).Json.data
+$g3 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId2; goodsName = '被拒过期拍品'; startPrice = 50.00; stepPrice = 5.00 } $Anchor.Token).Json.data
 Invoke-Case POST "$root/rooms/$roomCode2/start" $null $Anchor.Token | Out-Null
 Invoke-Case POST "$root/goods/$g3/start" $null $Anchor.Token | Out-Null
-Start-Sleep -Seconds 2   # 等 g3 过期
 
 $key1 = "bid:goods:$g1"
 $R1 = [guid]::NewGuid().ToString(); $R2 = [guid]::NewGuid().ToString()
@@ -159,6 +158,10 @@ $nullPrev = Get-Count "select count(*) from bid_record where goods_id=$g2 and st
 Report 'g2 被拒 prev_price 为 NULL（无当前价，不记 0 元）' ($nullPrev -eq 1) "nullCount=$nullPrev"
 
 # ---- 5 g3 已过期：40906 落 ENDED，prev_price=起拍价 ---------------------------
+# 新规则不再有 durationSeconds：白盒把热态 endMillis 改到过去造"已过期"，紧接着出价。
+# 无论落锤扫描是否已先冻结 g3，迟到出价都统一归因 ENDED + 当前价（decideReject 会回查 DB）。
+$g3Past = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() - 1000
+& docker exec my-redis redis-cli HSET "bid:goods:$g3" endMillis $g3Past 2>$null | Out-Null
 $r = BidWithReq $AudA.Token $g3 55 $R6
 Report '对已过期 g3 出价被拒 40906' ($r.Status -eq 409 -and $r.Json.code -eq 40906) "HTTP=$($r.Status) code=$($r.Json.code)"
 $reason3 = (Invoke-MySqlQuery "select reject_reason from bid_record where goods_id=$g3 and status=0").Trim()

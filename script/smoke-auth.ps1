@@ -71,7 +71,7 @@ if (-not $token) { throw '拿不到观众令牌，无法继续' }
 Write-Output "准备  观众令牌已领取（userId=$($login.Json.data.userId) role=$($login.Json.data.role)）"
 
 # ---- 1 默认拒绝：POST /goods 不带令牌 → 401/40102 --------------------------
-$goods = [ordered]@{ roomId = 1; sellerId = 1001; goodsName = '鉴权冒烟拍品'; startPrice = 100.00; stepPrice = 10.00; durationSeconds = 60 }
+$goods = [ordered]@{ roomId = 1; sellerId = 1001; goodsName = '鉴权冒烟拍品'; startPrice = 100.00; stepPrice = 10.00 }
 $r = Invoke-Case POST "$root/goods" $goods $null
 Report '无令牌写操作被拒' ($r.Status -eq 401 -and $r.Json.code -eq 40102) "HTTP=$($r.Status) code=$($r.Json.code) msg=$($r.Json.msg)"
 $noTokenMsg = $r.Json.msg

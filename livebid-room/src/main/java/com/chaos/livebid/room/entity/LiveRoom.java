@@ -42,9 +42,10 @@ public class LiveRoom {
     private String coverImg;
 
     /**
-     * 视频流地址，预留字段。
-     * 阶段3 的 LivePlatformGateway 会往这里写自建流(mediamtx/HLS)地址；
-     * 若走抖音等平台则由其回填。把"画面通道"和"数据通道"分开建模，
+     * 视频流地址（2-3）：自建 WebRTC 流（MediaMTX）的路径根地址，
+     * 形如 {@code http://localhost:8889/<roomCode>}，由开播动作写入、下播清空。
+     * 推流端在其后拼 /whip（WHIP），观看端拼 /whep（WHEP）。
+     * 把"画面通道"和"数据通道"分开建模，
      * 是因为两者延迟特性完全不同，需要各自独立扩容。
      */
     private String streamUrl;
