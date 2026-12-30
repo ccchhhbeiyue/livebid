@@ -15,6 +15,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = 'http://localhost:8080'
@@ -58,7 +60,7 @@ function Publish-RoomEvent([long]$roomId, [string]$json) {
     # 走 stdin（-x）而不是命令行参数：Windows 的命令行解析会把 JSON 里的双引号
     # 当成参数分隔符吃掉，消息体到 Redis 时已经变成 {type:bid,roomId:87} 这种形状。
     # 实测踩过，现象是“连接收到了消息但断言匹配不上”，极易误判成服务端丢字段。
-    $out = $json | & docker exec -i my-redis redis-cli -x PUBLISH "livebid:events:room:$roomId" 2>$null
+    $out = $json | & docker exec -i $redisC redis-cli -x PUBLISH "livebid:events:room:$roomId" 2>$null
     $ErrorActionPreference = $prevEap
     return ($out | Select-Object -First 1)
 }

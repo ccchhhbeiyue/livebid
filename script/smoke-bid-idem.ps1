@@ -13,6 +13,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = 'http://localhost:8080'
@@ -56,11 +58,11 @@ function Invoke-MySqlQuery([string]$sql) {
     return $out
 }
 function Get-RedisHash([string]$key, [string]$field) {
-    $out = & docker exec my-redis redis-cli HGET $key $field 2>$null
+    $out = & docker exec $redisC redis-cli HGET $key $field 2>$null
     return ([string]$out).Trim()
 }
 function Get-RedisRaw([string[]]$redisArgs) {
-    $out = & docker exec my-redis redis-cli @redisArgs 2>$null
+    $out = & docker exec $redisC redis-cli @redisArgs 2>$null
     return ([string]$out).Trim()
 }
 
@@ -126,7 +128,7 @@ Report 'R2 仍只 1 条有效流水（重复未落库）' ($cntR2 -eq 1) "count=
 Invoke-MySql "delete from bid_record where room_id=$roomId"
 Invoke-MySql "delete from auction_goods where room_id=$roomId"
 Invoke-MySql "delete from live_room where room_code='$roomCode'"
-& docker exec my-redis redis-cli DEL $key1 "bid:req:$R1" "bid:req:$R2" 2>$null | Out-Null
+& docker exec $redisC redis-cli DEL $key1 "bid:req:$R1" "bid:req:$R2" 2>$null | Out-Null
 
 # ---- 汇总 -------------------------------------------------------------------
 Write-Output ''

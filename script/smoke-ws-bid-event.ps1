@@ -10,6 +10,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = 'http://localhost:8080'
@@ -180,7 +182,7 @@ if ($bids.Count -eq 4) {
 Invoke-MySql "delete from bid_record where room_id=$roomId" | Out-Null
 Invoke-MySql "delete from auction_goods where room_id=$roomId" | Out-Null
 Invoke-MySql "delete from live_room where room_code='$roomCode'" | Out-Null
-& docker exec my-redis redis-cli DEL "bid:goods:$goodsId" "bid:rank:$goodsId" 2>$null | Out-Null
+& docker exec $redisC redis-cli DEL "bid:goods:$goodsId" "bid:rank:$goodsId" 2>$null | Out-Null
 
 Write-Output ''
 Write-Output "汇总  通过=$pass  失败=$fail"

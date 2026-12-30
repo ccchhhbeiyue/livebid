@@ -14,6 +14,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = 'http://localhost:8080'
@@ -57,11 +59,11 @@ function Invoke-MySqlScalar([string]$sql) {
     return (([string]($out | Select-Object -First 1))).Trim()
 }
 function Get-RedisHash([string]$key, [string]$field) {
-    $out = & docker exec my-redis redis-cli HGET $key $field 2>$null
+    $out = & docker exec $redisC redis-cli HGET $key $field 2>$null
     return ([string]$out).Trim()
 }
 function Set-RedisHash([string]$key, [string]$field, [string]$value) {
-    & docker exec my-redis redis-cli HSET $key $field $value 2>$null | Out-Null
+    & docker exec $redisC redis-cli HSET $key $field $value 2>$null | Out-Null
 }
 
 function New-Account([string]$username, [int]$role) {
@@ -177,8 +179,8 @@ Invoke-MySql "delete from auction_order where goods_id=$goodsId"
 Invoke-MySql "delete from bid_record where room_id=$roomId"
 Invoke-MySql "delete from auction_goods where room_id=$roomId"
 Invoke-MySql "delete from live_room where room_code='$roomCode'"
-& docker exec my-redis redis-cli DEL "bid:goods:$goodsId" 2>$null | Out-Null
-& docker exec my-redis redis-cli DEL "bid:rank:$goodsId" 2>$null | Out-Null
+& docker exec $redisC redis-cli DEL "bid:goods:$goodsId" 2>$null | Out-Null
+& docker exec $redisC redis-cli DEL "bid:rank:$goodsId" 2>$null | Out-Null
 
 Write-Output ''
 Write-Output "========== 时钟对齐冒烟结果：通过 $pass / 失败 $fail =========="

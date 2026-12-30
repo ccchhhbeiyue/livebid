@@ -14,6 +14,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
@@ -35,7 +37,7 @@ function Report([string]$name, [bool]$ok, [string]$detail) {
 # Java 侧（BidHotStateStore）传的也是裸名，两边保持一致。
 function Invoke-Redis([string[]]$redisArgs) {
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    $out = & docker exec my-redis redis-cli @redisArgs 2>$null
+    $out = & docker exec $redisC redis-cli @redisArgs 2>$null
     $ErrorActionPreference = $prevEap
     # 前面那个逗号不能省：PowerShell 的函数返回会把数组摊平进管道，
     # 只有一行输出时调用方拿到的是字符串本身，$r[0] 取到的就成了「第一个字符」而不是第一行。

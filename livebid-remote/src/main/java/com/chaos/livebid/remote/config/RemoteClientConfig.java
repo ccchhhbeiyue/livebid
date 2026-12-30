@@ -2,10 +2,17 @@ package com.chaos.livebid.remote.config;
 
 import com.chaos.livebid.api.TrustedHeaders;
 import feign.RequestInterceptor;
+import io.micrometer.tracing.TraceContext;
+import io.micrometer.tracing.Tracer;
+import io.micrometer.tracing.propagation.Propagator;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cloud.openfeign.EnableFeignClients;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * Feign 远程调用装配点（阶段4 新增）。
@@ -33,5 +40,35 @@ public class RemoteClientConfig {
     public RequestInterceptor internalTokenInterceptor(
             @Value("${livebid.internal.token:livebid-internal-token}") String internalToken) {
         return template -> template.header(TrustedHeaders.INTERNAL_TOKEN, internalToken);
+    }
+
+    /**
+     * 阶段5-2：把当前链路上下文注入 Feign 请求头，让下游服务的 HTTP span 接在本服务的调用 span 下面。
+     * <p>
+     * 【为什么用 Propagator 而不是手拼 traceparent】
+     * 注入字段与格式由 Boot 的 tracing 自动配置决定（默认 W3C，兼容 B3）；
+     * 手拼只能兼容一种格式，采样位、十六进制填充等细节也容易写错。
+     * <p>
+     * 【为什么用 ObjectProvider 取 Tracer/Propagator】
+     * 本模块是共享库，不应强绑运行期必须有 tracing Bean；
+     * 未接入 tracing 的上下文里 getIfAvailable() 返回 null，拦截器直接放行。
+     */
+    @Bean
+    public RequestInterceptor traceContextInterceptor(ObjectProvider<Tracer> tracerProvider,
+                                                      ObjectProvider<Propagator> propagatorProvider) {
+        return template -> {
+            Tracer tracer = tracerProvider.getIfAvailable();
+            Propagator propagator = propagatorProvider.getIfAvailable();
+            if (tracer == null || propagator == null) {
+                return;
+            }
+            TraceContext context = tracer.currentTraceContext().context();
+            if (context == null) {
+                return;
+            }
+            Map<String, String> headers = new HashMap<>();
+            propagator.inject(context, headers, Map::put);
+            headers.forEach(template::header);
+        };
     }
 }

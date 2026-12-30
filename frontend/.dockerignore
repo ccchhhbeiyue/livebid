@@ -1,0 +1,9 @@
+# 前端镜像 context 只需 nginx.conf 与 dist 构建产物
+node_modules
+src
+index.html
+package.json
+package-lock.json
+tsconfig.json
+vite.config.ts
+Dockerfile

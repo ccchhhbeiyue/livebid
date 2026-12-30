@@ -10,6 +10,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = 'http://localhost:8080'
@@ -47,19 +49,19 @@ function Invoke-MySql([string]$sql) {
 
 # ZSet 读用单条命令，输出靠 -1/-2 之类参数区分不了，故统一走 redis-cli 的原始返回。
 function Get-ZScore([string]$key, [string]$member) {
-    $out = & docker exec my-redis redis-cli ZSCORE $key $member 2>$null
+    $out = & docker exec $redisC redis-cli ZSCORE $key $member 2>$null
     return ([string]$out).Trim()
 }
 function Get-ZCard([string]$key) {
-    $out = & docker exec my-redis redis-cli ZCARD $key 2>$null
+    $out = & docker exec $redisC redis-cli ZCARD $key 2>$null
     return ([string]$out).Trim()
 }
 function Get-ZRevRange([string]$key) {
-    $out = & docker exec my-redis redis-cli ZREVRANGE $key 0 -1 WITHSCORES 2>$null
+    $out = & docker exec $redisC redis-cli ZREVRANGE $key 0 -1 WITHSCORES 2>$null
     return $out | Where-Object { $_ -match '\S' } | ForEach-Object { ([string]$_).Trim() }
 }
 function Get-RedisHash([string]$key, [string]$field) {
-    $out = & docker exec my-redis redis-cli HGET $key $field 2>$null
+    $out = & docker exec $redisC redis-cli HGET $key $field 2>$null
     return ([string]$out).Trim()
 }
 
@@ -165,7 +167,7 @@ Report '不存在的拍品返回 404/40401' ($r.Status -eq 404 -and $r.Json.code
 Invoke-MySql "delete from bid_record where room_id = $roomId"
 Invoke-MySql "delete from auction_goods where room_id = $roomId"
 Invoke-MySql "delete from live_room where room_code = '$roomCode'"
-& docker exec my-redis redis-cli DEL $key $rankKey 2>$null | Out-Null
+& docker exec $redisC redis-cli DEL $key $rankKey 2>$null | Out-Null
 
 Write-Output ''
 Write-Output "========== 排名冒烟结果：通过 $pass / 失败 $fail =========="

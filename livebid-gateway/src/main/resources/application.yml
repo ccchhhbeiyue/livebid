@@ -30,12 +30,58 @@ logging:
     name: logs/livebid-gateway.log
 
 management:
+  # 阶段5-2：链路追踪（与业务服务同款配置；网关不引入 livebid-shared.yml，需单独写）
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLING_PROBABILITY:1.0}
+    export:
+      otlp:
+        # 【节俭版】本地默认不开 OTLP 导出（无 Tempo 时避免 Connection refused 刷 error 日志）；
+        # 验证链路或 5-4 compose 部署时设 OTLP_TRACING_ENABLED=true（与业务服务保持一致）
+        enabled: ${OTLP_TRACING_ENABLED:false}
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          endpoint: ${OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
+    logging:
+      export:
+        otlp:
+          # 阶段5-3：Loki 的 OTLP 日志接收端点（与业务服务同款；网关不引 livebid-shared.yml，需单独写）
+          endpoint: ${OTLP_LOGS_ENDPOINT:http://localhost:3100/otlp/v1/logs}
+  logging:
+    export:
+      otlp:
+        # 阶段5-3：日志 OTLP 直推 Loki 总开关（【节俭版】默认关，验证/5-4 compose 时设 OTLP_LOGS_ENABLED=true；
+        # 同时控制 gateway.config.OtlpLoggingConfig 是否挂 logback 的 OpenTelemetryAppender）
+        enabled: ${OTLP_LOGS_ENABLED:false}
+  metrics:
+    distribution:
+      percentiles-histogram:
+        # 阶段5-1：HTTP 请求 P95 面板（网关是 WebFlux 栈，不引入 livebid-shared.yml，需单独配置）
+        http.server.requests: true
   endpoints:
     web:
       exposure:
-        # 只暴露 health 与 metrics（env/heapdump 会泄漏凭证与堆内存）
-        include: health,metrics
+        # 只暴露 health / metrics / prometheus（env/heapdump 会泄漏凭证与堆内存）
+        # prometheus：阶段5-1 接入，Prometheus 文本抓取格式（/actuator/prometheus，经网关需 role=2）
+        include: health,metrics,prometheus
   endpoint:
     health:
       # smoke-auth 断言：/actuator/health 匿名可访问，/actuator/metrics 需运营角色令牌
       show-details: always
+
+---
+# ============================================================================
+# prod profile（阶段5-4 容器化）：网关不引 livebid-shared.yml，需单独对齐——
+# 生产环境 health 不透出组件详情（业务服务的对应配置在 livebid-shared.yml）。
+# ============================================================================
+spring:
+  config:
+    activate:
+      on-profile: prod
+
+management:
+  endpoint:
+    health:
+      show-details: never

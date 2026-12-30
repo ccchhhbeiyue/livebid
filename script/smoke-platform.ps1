@@ -19,6 +19,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = 'http://localhost:8080'
@@ -250,7 +252,7 @@ $bid = Invoke-Case POST "$root/goods/$goodsId/bid" @{
 Report '观众出价 110 成功' ($bid.Status -eq 200) "HTTP=$($bid.Status) current=$($bid.Json.data.currentPrice)"
 
 $endSet = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() + 1000
-& docker exec my-redis redis-cli HSET "bid:goods:$goodsId" endMillis $endSet 2>$null | Out-Null
+& docker exec $redisC redis-cli HSET "bid:goods:$goodsId" endMillis $endSet 2>$null | Out-Null
 $settled = Wait-GoodsStatus $goodsId '3' 6000
 Report '白盒到期：落锤成交 status=3' $settled "settled=$settled"
 
@@ -295,11 +297,11 @@ Invoke-MySql "delete from auction_order where goods_id=$goodsId"
 Invoke-MySql "delete from bid_record where room_id=$roomId"
 Invoke-MySql "delete from auction_goods where room_id=$roomId"
 Invoke-MySql "delete from live_room where room_code='$roomCode'"
-& docker exec my-redis redis-cli DEL "bid:goods:$goodsId" 2>$null | Out-Null
-& docker exec my-redis redis-cli DEL "bid:rank:$goodsId" 2>$null | Out-Null
+& docker exec $redisC redis-cli DEL "bid:goods:$goodsId" 2>$null | Out-Null
+& docker exec $redisC redis-cli DEL "bid:rank:$goodsId" 2>$null | Out-Null
 foreach ($k in @("livebid:platform:callback:nonce:$okNonce", "livebid:platform:callback:nonce:$dupNonce",
         "livebid:platform:callback:event:$okEvent")) {
-    & docker exec my-redis redis-cli DEL $k 2>$null | Out-Null
+    & docker exec $redisC redis-cli DEL $k 2>$null | Out-Null
 }
 
 Write-Output ''

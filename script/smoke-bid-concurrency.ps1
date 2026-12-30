@@ -15,6 +15,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = 'http://localhost:8080'
@@ -64,7 +66,7 @@ function Invoke-MySqlScalar([string]$sql) {
     return ([string]($out | Where-Object { $_ -match '\S' } | Select-Object -First 1)).Trim()
 }
 function Get-RedisHash([string]$key, [string]$field) {
-    $out = & docker exec my-redis redis-cli HGET $key $field 2>$null
+    $out = & docker exec $redisC redis-cli HGET $key $field 2>$null
     return ([string]$out).Trim()
 }
 
@@ -242,7 +244,7 @@ Report '同价并发：无异常响应（other=0）' ($other -eq 0) "other=$othe
 Invoke-MySql "delete from bid_record where room_id in ($($roomIds -join ','))"
 Invoke-MySql "delete from auction_goods where room_id in ($($roomIds -join ','))"
 Invoke-MySql "delete from live_room where room_code in ($((($roomCodes | ForEach-Object { "'$_'" }) -join ',')))"
-foreach ($id in $goodsIds) { & docker exec my-redis redis-cli DEL "bid:goods:$id" 2>$null | Out-Null }
+foreach ($id in $goodsIds) { & docker exec $redisC redis-cli DEL "bid:goods:$id" 2>$null | Out-Null }
 
 # ---- 汇总 -------------------------------------------------------------------
 Write-Output ''

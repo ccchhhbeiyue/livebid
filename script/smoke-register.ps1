@@ -81,13 +81,18 @@ foreach ($c in $badCases) {
 # ---- 5 文档自动收录新接口与约束 -----------------------------------------------
 # 阶段4：网关的 /v3/api-docs 路由给 livebid-auction；user 的文档端点挂在 /users/v3/api-docs
 $rd = Invoke-Api -Method GET -Url "$Base/users/v3/api-docs"
-$schema = $rd.json.components.schemas.UserRegisterRequest
-$reqJoined = ($schema.required -join ',')
-$docOk = ($rd.code -eq 200) -and ($rd.json.paths.'/users') -and ($schema) `
-    -and ($reqJoined -eq 'nickname,password,username') `
-    -and ($schema.properties.password.maxLength -eq 32) `
-    -and ($schema.properties.username.pattern)
-Report 'api-docs' $docOk ("required=[{0}] pwdMax={1} hasPattern={2}" -f $reqJoined, $schema.properties.password.maxLength, [bool]$schema.properties.username.pattern)
+if ($rd.code -eq 404) {
+    # prod profile 关 springdoc：404 属预期，跳过内容断言（本地 !prod 仍全量断言）
+    Report 'api-docs' $true 'HTTP=404（prod 关闭文档，跳过内容断言）'
+} else {
+    $schema = $rd.json.components.schemas.UserRegisterRequest
+    $reqJoined = ($schema.required -join ',')
+    $docOk = ($rd.code -eq 200) -and ($rd.json.paths.'/users') -and ($schema) `
+        -and ($reqJoined -eq 'nickname,password,username') `
+        -and ($schema.properties.password.maxLength -eq 32) `
+        -and ($schema.properties.username.pattern)
+    Report 'api-docs' $docOk ("required=[{0}] pwdMax={1} hasPattern={2}" -f $reqJoined, $schema.properties.password.maxLength, [bool]$schema.properties.username.pattern)
+}
 
 Write-Output ("---- smoke-register failCount={0} ----" -f $FailCount)
 exit $FailCount

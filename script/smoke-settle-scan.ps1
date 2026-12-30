@@ -26,6 +26,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
@@ -82,7 +84,7 @@ function Get-DbRow([string]$sql) {
 # 原样返回 redis-cli 的每一行。函数名不能叫 R —— PowerShell 里 r 是 Invoke-History 的别名。
 function Invoke-Redis([string[]]$redisArgs) {
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    $out = & docker exec my-redis redis-cli @redisArgs 2>$null
+    $out = & docker exec $redisC redis-cli @redisArgs 2>$null
     $ErrorActionPreference = $prevEap
     # 前面那个逗号不能省：单行输出时调用方拿到的是字符串本身，$r[0] 会取到第一个字符。
     return ,@($out)

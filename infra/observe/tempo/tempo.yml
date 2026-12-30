@@ -1,0 +1,31 @@
+# ===========================================================================
+# Grafana Tempo 单进程配置（阶段5-2 链路追踪后端）
+# ===========================================================================
+# 节俭版：单容器、本地文件存储、只开 OTLP 接收（HTTP 4318 / gRPC 4317）+ 查询端口 3200。
+# 临时验证容器与 5-4 compose 的 observe profile 共用本文件；
+# 容器内需把 /var/tempo 挂成可写目录（临时容器用容器层即可）。
+#
+# 服务端 OTLP 端点配置在 livebid-shared.yml / gateway application.yml：
+#   management.opentelemetry.tracing.export.otlp.endpoint=http://localhost:4318/v1/traces
+# ===========================================================================
+
+server:
+  http_listen_port: 3200
+  grpc_listen_port: 9095
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: 0.0.0.0:4318
+        grpc:
+          endpoint: 0.0.0.0:4317
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks

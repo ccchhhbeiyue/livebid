@@ -1,5 +1,9 @@
 package com.chaos.livebid.mq;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.tracing.TraceContext;
+import io.micrometer.tracing.Tracer;
+import io.micrometer.tracing.propagation.Propagator;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.client.exception.MQClientException;
 import org.apache.rocketmq.client.producer.DefaultMQProducer;
@@ -7,6 +11,7 @@ import org.apache.rocketmq.client.producer.SendResult;
 import org.apache.rocketmq.common.message.Message;
 
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 
 /**
  * RocketMQ 生产者薄封装（阶段4 新增）。
@@ -32,12 +37,20 @@ public class RocketMqProducer {
     private static final int SEND_TIMEOUT_MILLIS = 3000;
 
     private final DefaultMQProducer producer;
+    private final MeterRegistry meterRegistry;
+    /** 阶段5-2：链路追踪（均可为 null：未接入 tracing 的上下文退回无 trace 传播模式） */
+    private final Tracer tracer;
+    private final Propagator propagator;
 
-    public RocketMqProducer(LivebidMqProperties properties) {
+    public RocketMqProducer(LivebidMqProperties properties, MeterRegistry meterRegistry,
+                            Tracer tracer, Propagator propagator) {
         this.producer = new DefaultMQProducer(properties.producerGroup());
         this.producer.setNamesrvAddr(properties.nameServer());
         this.producer.setSendMsgTimeout(SEND_TIMEOUT_MILLIS);
         this.producer.setRetryTimesWhenSendFailed(0);
+        this.meterRegistry = meterRegistry;
+        this.tracer = tracer;
+        this.propagator = propagator;
     }
 
     /**
@@ -66,8 +79,38 @@ public class RocketMqProducer {
      */
     public void send(String topic, String json) throws Exception {
         Message message = new Message(topic, json.getBytes(StandardCharsets.UTF_8));
-        SendResult result = producer.send(message);
-        log.debug("RocketMQ 消息已发送 topic={}, msgId={}, status={}",
-                topic, result.getMsgId(), result.getSendStatus());
+        injectTraceContext(message);
+        long startNanos = System.nanoTime();
+        try {
+            SendResult result = producer.send(message);
+            // 阶段5-1 指标：发送量按 topic/result 计数（成功/失败），配合 business 面板算发送 QoS
+            meterRegistry.counter("livebid.mq.publish", "topic", topic, "result", "success").increment();
+            log.debug("RocketMQ 消息已发送 topic={}, msgId={}, status={}",
+                    topic, result.getMsgId(), result.getSendStatus());
+        } catch (Exception e) {
+            meterRegistry.counter("livebid.mq.publish", "topic", topic, "result", "failed").increment();
+            throw e;
+        } finally {
+            // 发送耗时（含失败）统一进 timer，用于看 broker/网络抖动
+            meterRegistry.timer("livebid.mq.publish.duration", "topic", topic)
+                    .record(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+        }
+    }
+
+    /**
+     * 阶段5-2：把当前链路上下文写进消息用户属性（默认 W3C 即 traceparent / tracestate），
+     * 消费端（platform）用同一个 Propagator 提取后即可把消费 span 挂在发送 span 下面。
+     * <p>
+     * 发送线程若没有当前上下文（如定时任务直接调发送），则不写属性，消费端自建根 span。
+     */
+    private void injectTraceContext(Message message) {
+        if (tracer == null || propagator == null) {
+            return;
+        }
+        TraceContext context = tracer.currentTraceContext().context();
+        if (context == null) {
+            return;
+        }
+        propagator.inject(context, message, (carrier, key, value) -> carrier.putUserProperty(key, value));
     }
 }

@@ -107,13 +107,57 @@ jwt:
   access-token-ttl: 2h
 
 # ---------------------------------------------------------------------------
-# actuator 运维端点：白名单只暴露 health 与 metrics（env/heapdump 会泄漏凭证与整堆内存）
+# actuator 运维端点：只暴露 health / metrics / prometheus（env/heapdump 会泄漏凭证与整堆内存）
+# prometheus：阶段5-1 接入，Prometheus 文本抓取格式（/actuator/prometheus）
 # ---------------------------------------------------------------------------
 management:
+  # 阶段5-2：链路追踪（Micrometer Tracing + OTel 桥，OTLP HTTP 导出到 Tempo）
+  tracing:
+    sampling:
+      # 开发环境全量采样（Boot 默认 0.1 会漏掉大部分请求）；生产用环境变量下调
+      probability: ${TRACING_SAMPLING_PROBABILITY:1.0}
+    export:
+      otlp:
+        # 【节俭版】本地默认不开 OTLP 导出：观测栈不常驻，若开着而 Tempo 不在，
+        # 有秒级调度 span 的服务（auction/order）会每 ~12s 往 error 日志刷
+        # "Failed to export spans ... Connection refused" 堆栈。
+        # 要把链路送进 Tempo（临时容器 / 5-4 compose observe）时设 OTLP_TRACING_ENABLED=true；
+        # 关掉导出不影响 traceId/spanId 进日志与 traceparent 传播（span 照常创建，只是不外发）。
+        enabled: ${OTLP_TRACING_ENABLED:false}
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          # Tempo 的 OTLP HTTP 接收端点（临时容器/5-4 compose 都把 4318 映射到宿主）
+          endpoint: ${OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
+    logging:
+      export:
+        otlp:
+          # 阶段5-3：Loki 的原生 OTLP 日志接收端点（Loki 3.x 的 /otlp/v1/logs，应用直推无需 Promtail/Alloy）
+          endpoint: ${OTLP_LOGS_ENDPOINT:http://localhost:3100/otlp/v1/logs}
+  logging:
+    export:
+      otlp:
+        # 阶段5-3：日志 OTLP 直推 Loki 的总开关（【节俭版】与追踪同策略：观测栈不常驻，本地默认关，
+        # 否则 Loki 不在时 error 日志会刷 "Failed to export logs ... Connection refused"；
+        # 验证或 5-4 compose observe 时设 OTLP_LOGS_ENABLED=true。
+        # 开关同时控制 OtlpLoggingConfig（挂/不挂 logback 的 OpenTelemetryAppender），关时零开销）
+        enabled: ${OTLP_LOGS_ENABLED:false}
+  metrics:
+    distribution:
+      percentiles-histogram:
+        # 阶段5-1：P95 面板需要 _bucket 直方图；只给这几个关键 Timer 打开，
+        # 全开会让每个 URI 多出几十条桶序列（每个服务相同）
+        http.server.requests: true
+        http.client.requests: true
+        livebid.bid.duration: true
+        livebid.settle.lag: true
+        livebid.mq.publish.duration: true
+        jvm.gc.pause: true
   endpoints:
     web:
       exposure:
-        include: health,metrics
+        include: health,metrics,prometheus
   endpoint:
     health:
       # 开发环境 always 方便诊断组件状态；prod 文档里覆盖成 never

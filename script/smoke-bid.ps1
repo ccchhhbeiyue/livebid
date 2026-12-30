@@ -14,6 +14,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = 'http://localhost:8080'
@@ -57,7 +59,7 @@ function Invoke-MySqlQuery([string]$sql) {
     return $out
 }
 function Get-RedisHash([string]$key, [string]$field) {
-    $out = & docker exec my-redis redis-cli HGET $key $field 2>$null
+    $out = & docker exec $redisC redis-cli HGET $key $field 2>$null
     return ([string]$out).Trim()
 }
 
@@ -134,7 +136,7 @@ $g3 = (Invoke-Case POST "$root/goods" @{ roomId = $roomId2; goodsName = '过期�
 Invoke-Case POST "$root/rooms/$roomCode2/start" $null $Anchor.Token | Out-Null
 Invoke-Case POST "$root/goods/$g3/start" $null $Anchor.Token | Out-Null
 $g3Past = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() - 1000
-& docker exec my-redis redis-cli HSET "bid:goods:$g3" endMillis $g3Past 2>$null | Out-Null
+& docker exec $redisC redis-cli HSET "bid:goods:$g3" endMillis $g3Past 2>$null | Out-Null
 $r = Bid $AudA.Token $g3 55
 Report '对已过期拍品出价被拒 40906' ($r.Status -eq 409 -and $r.Json.code -eq 40906) "HTTP=$($r.Status) code=$($r.Json.code) msg=$($r.Json.msg)"
 
@@ -162,7 +164,7 @@ Report '竞拍中冷快照 bid_count 不回写（仍=0）' ($d.bidCount -eq 0) "
 Invoke-MySql "delete from bid_record where room_id in ($roomId, $roomId2)"
 Invoke-MySql "delete from auction_goods where room_id in ($roomId, $roomId2)"
 Invoke-MySql "delete from live_room where room_code in ('$roomCode', '$roomCode2')"
-& docker exec my-redis redis-cli DEL $key1 "bid:goods:$g3" 2>$null | Out-Null
+& docker exec $redisC redis-cli DEL $key1 "bid:goods:$g3" 2>$null | Out-Null
 
 # ---- 汇总 -------------------------------------------------------------------
 Write-Output ''

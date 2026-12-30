@@ -1,0 +1,12 @@
+# Grafana 面板 provisioning：容器内 /var/lib/grafana/dashboards 下的 JSON 自动加载
+apiVersion: 1
+
+providers:
+  - name: livebid
+    orgId: 1
+    folder: livebid
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

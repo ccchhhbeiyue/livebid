@@ -1,0 +1,31 @@
+# 阶段5-2：Grafana 数据源 provisioning —— Tempo（链路追踪），固定 uid=tempo
+# 面板/Explore 按 uid=tempo 引用；url 用容器网络别名 tempo（临时验证网络与 5-4 compose 同名）
+apiVersion: 1
+
+datasources:
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    isDefault: false
+    editable: false
+    jsonData:
+      # 链路 → 指标联动：在 trace 详情里跳转 Prometheus 查询（与 prometheus.yml 的 uid 对应）
+      tracesToMetrics:
+        datasourceUid: prometheus
+      # 阶段5-3：链路 → 日志联动（span 上的 Logs for this span 按钮）：按 trace_id 查 Loki，
+      # 与 loki.yml 的 uid 对应；tag 把 span 的 service.name 映射到 Loki 索引标签 service_name
+      # （Loki 把点归一成下划线；span 上没有该 tag 时按钮不出现，所以显式映射）
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: '-5m'
+        spanEndTimeShift: '5m'
+        tags:
+          - key: service.name
+            value: service_name
+        filterByTraceID: true
+        filterBySpanID: false
+        customQuery: false
+      nodeGraph:
+        enabled: true

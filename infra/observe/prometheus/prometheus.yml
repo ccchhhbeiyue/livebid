@@ -1,0 +1,48 @@
+# ===========================================================================
+# 阶段5-1：Prometheus 抓取配置（节俭版观测栈）
+# ===========================================================================
+# 【为什么直抓 8 个服务端口而不是走网关】
+# 网关对 /actuator/** 除 /actuator/health 外都要求运营角色（role=2）；
+# Prometheus 不该持有用户令牌，也不该为了抓指标扩大网关暴露面。
+#
+# 【targets 说明】
+# 阶段5-4 容器化后：targets 为 compose 服务名（livebid-gateway:8080 等），
+# 与 8 个服务处于同一个 compose 网络，由 observe profile 的 prometheus 容器直抓。
+# （5-1 本地 java -jar 验证时用的是 host.docker.internal:8080..8087；
+#   本地形态要抓指标时把本文件对应 target 改回 host.docker.internal 即可，注意
+#   本地形态下 7 个非网关服务监听在宿主 8081-8087，compose 形态下它们不映射到宿主）
+#
+# application 标签：给每条抓取结果打统一服务名，Grafana 面板统一按它聚合。
+# ===========================================================================
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: livebid
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ['livebid-gateway:8080']
+        labels:
+          application: livebid-gateway
+      - targets: ['livebid-user:8081']
+        labels:
+          application: livebid-user
+      - targets: ['livebid-room:8082']
+        labels:
+          application: livebid-room
+      - targets: ['livebid-auction:8083']
+        labels:
+          application: livebid-auction
+      - targets: ['livebid-order:8084']
+        labels:
+          application: livebid-order
+      - targets: ['livebid-notify:8085']
+        labels:
+          application: livebid-notify
+      - targets: ['livebid-platform:8086']
+        labels:
+          application: livebid-platform
+      - targets: ['livebid-file:8087']
+        labels:
+          application: livebid-file

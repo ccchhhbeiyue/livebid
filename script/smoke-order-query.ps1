@@ -15,6 +15,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
@@ -67,7 +69,7 @@ function Get-DbRow([string]$sql) {
 
 function Invoke-Redis([string[]]$redisArgs) {
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    $out = & docker exec my-redis redis-cli @redisArgs 2>$null
+    $out = & docker exec $redisC redis-cli @redisArgs 2>$null
     $ErrorActionPreference = $prevEap
     return ,@($out)
 }

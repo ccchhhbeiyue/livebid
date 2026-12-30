@@ -1,5 +1,7 @@
 package com.chaos.livebid.notify.web;
 
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.WebSocketSession;
 
@@ -30,6 +32,16 @@ public class RoomSessionRegistry {
 
     private final ConcurrentMap<Long, Set<WebSocketSession>> sessionsByRoom = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Long> roomBySessionId = new ConcurrentHashMap<>();
+
+    public RoomSessionRegistry(MeterRegistry meterRegistry) {
+        // 阶段5-1 指标：在线连接数 / 有连接房间数。Gauge 采集时只读内存计数，无额外开销
+        Gauge.builder("livebid.ws.sessions", this, registry -> registry.sessionCount())
+                .description("当前 WebSocket 在线连接数")
+                .register(meterRegistry);
+        Gauge.builder("livebid.ws.rooms", this, registry -> registry.roomCount())
+                .description("当前有 WebSocket 连接的房间数")
+                .register(meterRegistry);
+    }
 
     /**
      * 登记一条新连接。

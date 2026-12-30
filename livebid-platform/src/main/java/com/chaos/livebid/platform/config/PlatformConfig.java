@@ -9,6 +9,10 @@ import com.chaos.livebid.platform.gateway.LivePlatformGateway;
 import com.chaos.livebid.platform.gateway.PlatformLiveStateDriver;
 import com.chaos.livebid.platform.sync.PlatformSyncMqConsumer;
 import com.chaos.livebid.platform.sync.PlatformSyncServiceImpl;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.tracing.Tracer;
+import io.micrometer.tracing.propagation.Propagator;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -93,7 +97,12 @@ public class PlatformConfig {
     @Bean(initMethod = "start", destroyMethod = "shutdown")
     public PlatformSyncMqConsumer platformSyncMqConsumer(LivebidMqProperties properties,
                                                          PlatformSyncServiceImpl platformSyncService,
-                                                         JsonMapper jsonMapper) {
-        return new PlatformSyncMqConsumer(properties, platformSyncService, jsonMapper);
+                                                         JsonMapper jsonMapper,
+                                                         MeterRegistry meterRegistry,
+                                                         ObjectProvider<Tracer> tracerProvider,
+                                                         ObjectProvider<Propagator> propagatorProvider) {
+        // 阶段5-2：Tracer/Propagator 由 Boot tracing 自动配置提供；缺失时为 null（不产生消费 span）
+        return new PlatformSyncMqConsumer(properties, platformSyncService, jsonMapper, meterRegistry,
+                tracerProvider.getIfAvailable(), propagatorProvider.getIfAvailable());
     }
 }

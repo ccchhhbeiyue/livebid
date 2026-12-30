@@ -15,6 +15,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = 'http://localhost:8080'
@@ -58,11 +60,11 @@ function Invoke-MySqlQuery([string]$sql) {
     return $out
 }
 function Get-RedisHash([string]$key, [string]$field) {
-    $out = & docker exec my-redis redis-cli HGET $key $field 2>$null
+    $out = & docker exec $redisC redis-cli HGET $key $field 2>$null
     return ([string]$out).Trim()
 }
 function Get-RedisRaw([string[]]$redisArgs) {
-    $out = & docker exec my-redis redis-cli @redisArgs 2>$null
+    $out = & docker exec $redisC redis-cli @redisArgs 2>$null
     return ([string]$out).Trim()
 }
 function Get-Count([string]$sql) { return [int]((Invoke-MySqlQuery $sql).Trim()) }
@@ -161,7 +163,7 @@ Report 'g2 被拒 prev_price 为 NULL（无当前价，不记 0 元）' ($nullPr
 # 新规则不再有 durationSeconds：白盒把热态 endMillis 改到过去造"已过期"，紧接着出价。
 # 无论落锤扫描是否已先冻结 g3，迟到出价都统一归因 ENDED + 当前价（decideReject 会回查 DB）。
 $g3Past = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() - 1000
-& docker exec my-redis redis-cli HSET "bid:goods:$g3" endMillis $g3Past 2>$null | Out-Null
+& docker exec $redisC redis-cli HSET "bid:goods:$g3" endMillis $g3Past 2>$null | Out-Null
 $r = BidWithReq $AudA.Token $g3 55 $R6
 Report '对已过期 g3 出价被拒 40906' ($r.Status -eq 409 -and $r.Json.code -eq 40906) "HTTP=$($r.Status) code=$($r.Json.code)"
 $reason3 = (Invoke-MySqlQuery "select reject_reason from bid_record where goods_id=$g3 and status=0").Trim()
@@ -203,7 +205,7 @@ Report '撞唯一键后 R2 仍只有 1 条流水（重复未多写）' ($r2cnt -
 Invoke-MySql "delete from bid_record where room_id in ($roomId, $roomId2)"
 Invoke-MySql "delete from auction_goods where room_id in ($roomId, $roomId2)"
 Invoke-MySql "delete from live_room where room_code in ('$roomCode', '$roomCode2')"
-& docker exec my-redis redis-cli DEL $key1 "bid:goods:$g2" "bid:goods:$g3" "bid:req:$R2" 2>$null | Out-Null
+& docker exec $redisC redis-cli DEL $key1 "bid:goods:$g2" "bid:goods:$g3" "bid:req:$R2" 2>$null | Out-Null
 
 # ---- 汇总 -------------------------------------------------------------------
 Write-Output ''

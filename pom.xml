@@ -82,6 +82,13 @@
           SCA BOM 里对 rocketmq 的托管值是 5.3.1，所以这里显式锁定覆盖它。
         -->
         <rocketmq-client.version>5.3.3</rocketmq-client.version>
+        <!--
+          阶段5-3：OpenTelemetry Logback Appender（把 logback 日志按 OTLP 直推 Loki，替代 Promtail 采集器）。
+          ★ 这是 -alpha 制品线（2.x-alpha），版本必须与 Boot 4.0.6 管理的 opentelemetry.version=1.55.0 配套：
+             instrumentation 2.21.0 ↔ opentelemetry-bom 1.55.0（查 instrumentation-bom 2.21.0 的 pom 得到）。
+          升级 Boot（含 opentelemetry.version）时这行必须跟着核对，否则运行期可能是 NoSuchMethodError。
+        -->
+        <opentelemetry-instrumentation.version>2.21.0</opentelemetry-instrumentation.version>
     </properties>
 
     <!--
@@ -113,6 +120,13 @@
                 <groupId>org.apache.rocketmq</groupId>
                 <artifactId>rocketmq-client</artifactId>
                 <version>${rocketmq-client.version}</version>
+            </dependency>
+
+            <!-- 阶段5-3：logback → OTLP 日志桥（版本线配套说明见上方 property） -->
+            <dependency>
+                <groupId>io.opentelemetry.instrumentation</groupId>
+                <artifactId>opentelemetry-logback-appender-1.0</artifactId>
+                <version>${opentelemetry-instrumentation.version}-alpha</version>
             </dependency>
 
             <dependency>

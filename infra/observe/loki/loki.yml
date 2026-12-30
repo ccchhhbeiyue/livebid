@@ -1,0 +1,51 @@
+# ===========================================================================
+# Grafana Loki 单进程配置（阶段5-3 集中日志）
+# ===========================================================================
+# 节俭版：不引 Promtail / Alloy 任何采集器 —— 8 个服务用 Boot 4 的 OTLP 日志导出
+# （OTLP_LOGS_ENABLED=true）直推到本容器的原生 OTLP 端点 /otlp/v1/logs（Loki 3.x 内置）。
+# 只做一件事：收日志 + 本地文件存储 + 3100 查询端口，单容器 256m 内存开发够用。
+# 临时验证容器与 5-4 compose 的 observe profile 共用本文件；
+# 容器内需把 /loki 挂成可写目录（临时容器用容器层即可，重启即清空）。
+#
+# 服务端 OTLP 端点配置在 livebid-shared.yml / gateway application.yml：
+#   management.opentelemetry.logging.export.otlp.endpoint=http://localhost:3100/otlp/v1/logs
+#
+# OTLP → Loki 映射（Loki 3.x 默认行为，不用配）：
+#   - 资源属性 service.name → 索引标签 service_name（点自动归一成下划线），按服务过滤 {service_name="livebid-auction"}
+#   - LogRecord 的 trace_id / span_id 等 → 结构化元数据，可用 | trace_id="..." 过滤，不增加流基数
+#   - 正文 = 日志消息原文（OTLP body）
+# ===========================================================================
+
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9095
+
+# 单机模式：单进程、本地文件系统存 chunk、内存环
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+# v13 + tsdb 是 Loki 3.x 的默认组合；结构化元数据（OTLP 的 trace_id）要求 v13
+schema_config:
+  configs:
+    - from: 2024-01-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  # OTLP ingestion 强制要求（Loki 3.x 默认已是 true，显式写出防止默认值变化时静默拒收）
+  allow_structured_metadata: true

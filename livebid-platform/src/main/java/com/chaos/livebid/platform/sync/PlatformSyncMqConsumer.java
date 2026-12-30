@@ -2,17 +2,31 @@ package com.chaos.livebid.platform.sync;
 
 import com.chaos.livebid.api.PlatformSyncMessage;
 import com.chaos.livebid.mq.LivebidMqProperties;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.tracing.Span;
+import io.micrometer.tracing.Tracer;
+import io.micrometer.tracing.propagation.Propagator;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.client.consumer.DefaultMQPushConsumer;
 import org.apache.rocketmq.client.consumer.listener.ConsumeOrderlyContext;
 import org.apache.rocketmq.client.consumer.listener.ConsumeOrderlyStatus;
 import org.apache.rocketmq.client.consumer.listener.MessageListenerOrderly;
+import org.apache.rocketmq.client.consumer.store.OffsetStore;
+import org.apache.rocketmq.client.consumer.store.ReadOffsetType;
 import org.apache.rocketmq.client.exception.MQClientException;
+import org.apache.rocketmq.client.impl.consumer.DefaultMQPushConsumerImpl;
 import org.apache.rocketmq.common.message.MessageExt;
+import org.apache.rocketmq.common.message.MessageQueue;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 平台同步消息消费者（阶段4 新增）：订阅 LIVEBID_PLATFORM_SYNC，把消息翻译回
@@ -39,12 +53,27 @@ public class PlatformSyncMqConsumer {
     private final DefaultMQPushConsumer consumer;
     private final PlatformSyncServiceImpl syncService;
     private final JsonMapper jsonMapper;
+    private final MeterRegistry meterRegistry;
+    /** 阶段5-2：链路追踪（均可为 null：未接入 tracing 时不产生消费 span） */
+    private final Tracer tracer;
+    private final Propagator propagator;
+    private final String topic;
+    /** 阶段5-1：消费堆积缓存（Gauge 只读这个值，后台线程定期刷新） */
+    private final AtomicLong lagMessages = new AtomicLong(0L);
+    private volatile ScheduledExecutorService lagRefresher;
 
     public PlatformSyncMqConsumer(LivebidMqProperties properties,
                                   PlatformSyncServiceImpl syncService,
-                                  JsonMapper jsonMapper) {
+                                  JsonMapper jsonMapper,
+                                  MeterRegistry meterRegistry,
+                                  Tracer tracer,
+                                  Propagator propagator) {
         this.syncService = syncService;
         this.jsonMapper = jsonMapper;
+        this.meterRegistry = meterRegistry;
+        this.tracer = tracer;
+        this.propagator = propagator;
+        this.topic = properties.platformSyncTopic();
         this.consumer = new DefaultMQPushConsumer(properties.consumerGroup());
         this.consumer.setNamesrvAddr(properties.nameServer());
         try {
@@ -55,16 +84,31 @@ public class PlatformSyncMqConsumer {
                     "订阅平台同步 topic 失败 topic=" + properties.platformSyncTopic(), e);
         }
         this.consumer.setMessageListener((MessageListenerOrderly) this::consume);
+        Gauge.builder("livebid.mq.consumer.lag", lagMessages, AtomicLong::doubleValue)
+                .description("平台同步消费组堆积消息数（各队列 maxOffset - consumerOffset 之和）")
+                .tag("topic", topic)
+                .tag("group", properties.consumerGroup())
+                .register(meterRegistry);
     }
 
     /** 启动消费者（Spring 在 Bean 初始化时调用） */
     public void start() throws MQClientException {
         consumer.start();
         log.info("平台同步消费者已启动 group={}", consumer.getConsumerGroup());
+        // 阶段5-1：独立 daemon 线程每 15s 刷新一次消费堆积，Gauge 采集时不访问 broker
+        lagRefresher = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "platform-sync-mq-lag");
+            thread.setDaemon(true);
+            return thread;
+        });
+        lagRefresher.scheduleWithFixedDelay(this::refreshLag, 5, 15, TimeUnit.SECONDS);
     }
 
     /** 关闭消费者（容器关闭时调用） */
     public void shutdown() {
+        if (lagRefresher != null) {
+            lagRefresher.shutdownNow();
+        }
         consumer.shutdown();
     }
 
@@ -77,12 +121,79 @@ public class PlatformSyncMqConsumer {
 
     private void handle(MessageExt message) {
         String body = new String(message.getBody(), StandardCharsets.UTF_8);
+        Span span = startConsumeSpan(message);
+        try (Tracer.SpanInScope ignored = (tracer != null && span != null) ? tracer.withSpan(span) : null) {
+            try {
+                PlatformSyncMessage msg = jsonMapper.readValue(body, PlatformSyncMessage.class);
+                dispatch(msg);
+                // 阶段5-1 指标：消费量按 topic/group/result 计数
+                meterRegistry.counter("livebid.mq.consume", "topic", topic,
+                        "group", consumer.getConsumerGroup(), "result", "success").increment();
+            } catch (Exception e) {
+                if (span != null) {
+                    span.error(e);
+                }
+                meterRegistry.counter("livebid.mq.consume", "topic", topic,
+                        "group", consumer.getConsumerGroup(), "result", "failed").increment();
+                log.error("平台同步消息处理失败，已丢弃 topic={}, msgId={}, 原因={}",
+                        message.getTopic(), message.getMsgId(), e.getMessage(), e);
+            }
+        } finally {
+            if (span != null) {
+                span.end();
+            }
+        }
+    }
+
+    /**
+     * 阶段5-2：从消息用户属性提取发送端上下文并创建消费 span（parent = 发送 span）；
+     * 消息未带 trace 属性时（旧版本生产者/外部投递）退回创建根 span，不影响业务处理。
+     */
+    private Span startConsumeSpan(MessageExt message) {
+        if (tracer == null || propagator == null) {
+            return null;
+        }
+        Span.Builder builder = propagator.extract(message, (carrier, key) -> carrier.getUserProperty(key));
+        if (builder == null || builder == Span.Builder.NOOP) {
+            builder = tracer.spanBuilder();
+        }
+        return builder.name(topic + " process")
+                .tag("messaging.system", "rocketmq")
+                .tag("messaging.destination.name", topic)
+                .tag("messaging.operation", "process")
+                .tag("messaging.message.id", message.getMsgId())
+                .start();
+    }
+
+    /**
+     * 阶段5-1：用客户端内部 offset 统计估算消费堆积（所有订阅队列 maxOffset - consumedOffset 之和）。
+     * <p>
+     * 【为什么不用 RocketMQ Admin 工具】
+     * 引 rocketmq-tools 只为一个数字太重；DefaultMQPushConsumerImpl 已暴露
+     * fetchSubscribeMessageQueues / maxOffset / OffsetStore，直接用现有客户端即可。
+     * 【为什么失败保留上次值】
+     * namesrv/broker 短暂不可达时若写成 0，会与「真的追平了」混淆；留旧值更安全。
+     */
+    private void refreshLag() {
         try {
-            PlatformSyncMessage msg = jsonMapper.readValue(body, PlatformSyncMessage.class);
-            dispatch(msg);
+            DefaultMQPushConsumerImpl impl = consumer.getDefaultMQPushConsumerImpl();
+            Set<MessageQueue> queues = impl.fetchSubscribeMessageQueues(topic);
+            OffsetStore offsetStore = impl.getOffsetStore();
+            long total = 0L;
+            for (MessageQueue queue : queues) {
+                long maxOffset = impl.maxOffset(queue);
+                long consumedOffset = offsetStore.readOffset(queue, ReadOffsetType.MEMORY_FIRST_THEN_STORE);
+                if (consumedOffset < 0) {
+                    // 尚未提交过 offset：把队列已有的消息都算作待消费
+                    consumedOffset = impl.minOffset(queue);
+                }
+                if (maxOffset > consumedOffset) {
+                    total += maxOffset - consumedOffset;
+                }
+            }
+            lagMessages.set(total);
         } catch (Exception e) {
-            log.error("平台同步消息处理失败，已丢弃 topic={}, msgId={}, 原因={}",
-                    message.getTopic(), message.getMsgId(), e.getMessage(), e);
+            log.debug("平台同步消费堆积刷新失败（保留上次值）：{}", e.getMessage());
         }
     }
 

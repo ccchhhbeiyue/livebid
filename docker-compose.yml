@@ -1,0 +1,504 @@
+# ===========================================================================
+# livebid Docker Compose 交付编排（阶段5-4 容器化）
+# ===========================================================================
+# 【先决条件】（详见 README「部署（Docker Compose）」章节）
+#   1. 宿主机已 mvn package 产出 8 个可执行 jar；前端已 npm run build 产出 dist
+#   2. 宿主机 MySQL 8.4 在跑（【节俭版】不另起 MySQL 容器，容器经 host.docker.internal 访问），
+#      且已建容器专用账号（只授权 live_bid.*，与本地开发 root 互不影响）：
+#        CREATE USER IF NOT EXISTS 'livebid'@'%' IDENTIFIED BY '<DB_PASSWORD>';
+#        GRANT ALL PRIVILEGES ON live_bid.* TO 'livebid'@'%';
+#        FLUSH PRIVILEGES;
+#   3. 复制 .env.example 为 .env 并填写凭证（.env 已被 .gitignore 忽略，不入库）
+#
+# 【用法】
+#   docker compose up -d --build             # 中间件(redis/nacos/rocketmq) + 8 服务 + 前端 Nginx
+#   docker compose --profile observe up -d   # 追加观测栈：Prometheus/Grafana/Tempo/Loki
+#   docker compose --profile media up -d     # 追加 MediaMTX（直播视频，可选）
+#   docker compose down                      # 停并删容器/网络（命名卷保留）
+#   OTLP 开关：起 observe 时把 OTLP_TRACING_ENABLED/OTLP_LOGS_ENABLED 置 true
+#   （shell 临时变量或写进 .env 再 up）；导出端点固定指向 compose 内 tempo/loki 服务名。
+#
+# 【端口一览（宿主机）】
+#   前端 80（/api、/ws、/uploads 反代网关）、网关 8080、Redis 6379、
+#   Nacos 8848/9848/9849、RocketMQ 9876 与 10909/10911/10912、
+#   observe：Prometheus 9090、Grafana 3000、Tempo 3200/4318、Loki 3100、
+#   media：MediaMTX 8889/8189(udp)/9997。
+#   8 个业务服务只暴露网关（Prometheus 在 compose 网络内按服务名直抓其余 7 个）。
+#
+# 【内存】（节俭版）
+#   -Xmx 沿用本地 _start.ps1 的 160m~192m + 每服务 mem_limit 384m/448m；
+#   中间件 mem_limit 按实测 RSS 给（Nacos 1g、Broker 768m、NameServer 448m、Redis 128m）；
+#   MySQL 用宿主进程不占容器内存。
+# ===========================================================================
+name: livebid
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# 7 个 MVC 服务共用环境（都 import livebid-shared.yml，连 DB/Redis/Nacos/MQ）
+x-mvc-env: &mvc-env
+  SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-prod}
+  DB_HOST: ${DB_HOST:-host.docker.internal}
+  DB_PORT: ${DB_PORT:-3306}
+  DB_NAME: ${DB_NAME:-live_bid}
+  DB_USERNAME: ${DB_USERNAME:?在 .env 里设置 DB_USERNAME}
+  DB_PASSWORD: ${DB_PASSWORD:?在 .env 里设置 DB_PASSWORD}
+  REDIS_HOST: redis
+  NACOS_ADDR: nacos:8848
+  ROCKETMQ_NAME_SERVER: rocketmq-namesrv:9876
+  JWT_SECRET: ${JWT_SECRET:?在 .env 里设置 JWT_SECRET}
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN:-livebid-internal-token}
+  TZ: Asia/Shanghai
+  # 5-2/5-3 观测导出开关：默认关（与本地节俭版一致）；起 observe 时改 true
+  OTLP_TRACING_ENABLED: ${OTLP_TRACING_ENABLED:-false}
+  OTLP_TRACES_ENDPOINT: http://tempo:4318/v1/traces
+  OTLP_LOGS_ENABLED: ${OTLP_LOGS_ENABLED:-false}
+  OTLP_LOGS_ENDPOINT: http://loki:3100/otlp/v1/logs
+
+# 网关（WebFlux 栈，不引 livebid-shared.yml）：不连 DB/Redis/MQ，只要 Nacos 与 JWT
+x-gateway-env: &gateway-env
+  SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-prod}
+  NACOS_ADDR: nacos:8848
+  JWT_SECRET: ${JWT_SECRET:?在 .env 里设置 JWT_SECRET}
+  TZ: Asia/Shanghai
+  OTLP_TRACING_ENABLED: ${OTLP_TRACING_ENABLED:-false}
+  OTLP_TRACES_ENDPOINT: http://tempo:4318/v1/traces
+  OTLP_LOGS_ENABLED: ${OTLP_LOGS_ENABLED:-false}
+  OTLP_LOGS_ENDPOINT: http://loki:3100/otlp/v1/logs
+
+# 7 个业务服务的公共中间件依赖（全部 healthy 才起业务）
+x-infra-deps: &infra-deps
+  redis:
+    condition: service_healthy
+  nacos:
+    condition: service_healthy
+  rocketmq-namesrv:
+    condition: service_healthy
+  rocketmq-broker:
+    condition: service_healthy
+
+services:
+  # =========================================================================
+  # 基础设施（MySQL 不在 compose：节俭版复用宿主机 MySQL 8.4）
+  # =========================================================================
+  redis:
+    image: redis:latest
+    container_name: livebid-redis
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "6379:6379"
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  nacos:
+    image: docker.m.daocloud.io/nacos/nacos-server:v3.1.1
+    container_name: livebid-nacos
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      MODE: standalone
+      NACOS_AUTH_ENABLE: "false"
+      # Nacos 3.x 必须设 NACOS_AUTH_TOKEN（≥32 字节 secret 的 Base64）；值与本地 my-nacos 一致
+      NACOS_AUTH_TOKEN: ${NACOS_AUTH_TOKEN:?在 .env 里设置 NACOS_AUTH_TOKEN}
+      NACOS_AUTH_IDENTITY_KEY: ${NACOS_AUTH_IDENTITY_KEY:-livebid}
+      NACOS_AUTH_IDENTITY_VALUE: ${NACOS_AUTH_IDENTITY_VALUE:-livebid}
+      JVM_XMS: 256m
+      JVM_XMX: 384m
+      JVM_XMN: 128m
+      JVM_MS: 128m
+      JVM_MMS: 320m
+      TIME_ZONE: Asia/Shanghai
+    ports:
+      - "8848:8848"
+      - "9848:9848"
+      - "9849:9849"
+    mem_limit: 1024m
+    healthcheck:
+      # Nacos 3.x 健康端点在 console 端口（容器内 8080）的 /v3/console/health/readiness
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/v3/console/health/readiness >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  rocketmq-namesrv:
+    image: docker.m.daocloud.io/apache/rocketmq:5.3.3
+    container_name: livebid-rocketmq-namesrv
+    restart: unless-stopped
+    logging: *default-logging
+    command: sh mqnamesrv
+    environment:
+      JAVA_OPT_EXT: -Xms256m -Xmx256m -Xmn128m
+    ports:
+      - "9876:9876"
+    mem_limit: 448m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9876"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+
+  rocketmq-broker:
+    image: docker.m.daocloud.io/apache/rocketmq:5.3.3
+    container_name: livebid-rocketmq-broker
+    restart: unless-stopped
+    logging: *default-logging
+    # brokerIP1=rocketmq-broker（infra/rocketmq/broker.conf）：容器网络内可解析的服务名
+    command: sh mqbroker -n rocketmq-namesrv:9876 -c /home/rocketmq/broker.conf
+    environment:
+      JAVA_OPT_EXT: -Xms256m -Xmx384m -Xmn128m
+    volumes:
+      - ./infra/rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
+    ports:
+      - "10909:10909"
+      - "10911:10911"
+      - "10912:10912"
+    mem_limit: 768m
+    depends_on:
+      rocketmq-namesrv:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10911"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 20s
+
+  # =========================================================================
+  # 业务服务（8 个，镜像共用根 Dockerfile，按 JAR_FILE build-arg 区分）
+  # 健康探针：bash /dev/tcp 发 GET /actuator/health，正文含 UP 即健康
+  # （JRE 基础镜像没有 curl；端口探活会误判「进程在、应用未起」）
+  # =========================================================================
+
+  # user 持有 Flyway 迁移：先等它 healthy，其余 6 个业务服务才启动
+  livebid-user:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        JAR_FILE: livebid-user/target/livebid-user-0.0.1-SNAPSHOT.jar
+    image: livebid-user:local
+    container_name: livebid-user
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      <<: *mvc-env
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx160m -Duser.timezone=Asia/Shanghai
+    depends_on:
+      <<: *infra-deps
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
+
+  livebid-room:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        JAR_FILE: livebid-room/target/livebid-room-0.0.1-SNAPSHOT.jar
+    image: livebid-room:local
+    container_name: livebid-room
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      <<: *mvc-env
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx160m -Duser.timezone=Asia/Shanghai
+    depends_on:
+      <<: *infra-deps
+      livebid-user:
+        condition: service_healthy
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8082 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
+
+  livebid-auction:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        JAR_FILE: livebid-auction/target/livebid-auction-0.0.1-SNAPSHOT.jar
+    image: livebid-auction:local
+    container_name: livebid-auction
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      <<: *mvc-env
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx192m -Duser.timezone=Asia/Shanghai
+    depends_on:
+      <<: *infra-deps
+      livebid-user:
+        condition: service_healthy
+    mem_limit: 448m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8083 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
+
+  livebid-order:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        JAR_FILE: livebid-order/target/livebid-order-0.0.1-SNAPSHOT.jar
+    image: livebid-order:local
+    container_name: livebid-order
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      <<: *mvc-env
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx160m -Duser.timezone=Asia/Shanghai
+    depends_on:
+      <<: *infra-deps
+      livebid-user:
+        condition: service_healthy
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8084 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
+
+  livebid-notify:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        JAR_FILE: livebid-notify/target/livebid-notify-0.0.1-SNAPSHOT.jar
+    image: livebid-notify:local
+    container_name: livebid-notify
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      <<: *mvc-env
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx160m -Duser.timezone=Asia/Shanghai
+    depends_on:
+      <<: *infra-deps
+      livebid-user:
+        condition: service_healthy
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8085 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
+
+  livebid-platform:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        JAR_FILE: livebid-platform/target/livebid-platform-0.0.1-SNAPSHOT.jar
+    image: livebid-platform:local
+    container_name: livebid-platform
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      <<: *mvc-env
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx192m -Duser.timezone=Asia/Shanghai
+    depends_on:
+      <<: *infra-deps
+      livebid-user:
+        condition: service_healthy
+    mem_limit: 448m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8086 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
+
+  livebid-file:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        JAR_FILE: livebid-file/target/livebid-file-0.0.1-SNAPSHOT.jar
+    image: livebid-file:local
+    container_name: livebid-file
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      <<: *mvc-env
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx160m -Duser.timezone=Asia/Shanghai
+      # 上传目录对齐挂载点（默认 uploads 相对工作目录 /app 也是同一路径，显式写出更清楚）
+      UPLOAD_DIR: /app/uploads
+    depends_on:
+      <<: *infra-deps
+      livebid-user:
+        condition: service_healthy
+    volumes:
+      - ./uploads:/app/uploads
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8087 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
+
+  livebid-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        JAR_FILE: livebid-gateway/target/livebid-gateway-0.0.1-SNAPSHOT.jar
+    image: livebid-gateway:local
+    container_name: livebid-gateway
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      <<: *gateway-env
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx192m -Duser.timezone=Asia/Shanghai
+    ports:
+      - "8080:8080"
+    # 等 7 个业务服务都 healthy 再起网关：up -d 完直接冒烟不必赌 Nacos 注册延迟
+    depends_on:
+      nacos:
+        condition: service_healthy
+      livebid-user:
+        condition: service_healthy
+      livebid-room:
+        condition: service_healthy
+      livebid-auction:
+        condition: service_healthy
+      livebid-order:
+        condition: service_healthy
+      livebid-notify:
+        condition: service_healthy
+      livebid-platform:
+        condition: service_healthy
+      livebid-file:
+        condition: service_healthy
+    mem_limit: 448m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
+
+  # =========================================================================
+  # 前端（Nginx 静态页 + /api、/ws、/uploads 反代网关）
+  # =========================================================================
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: livebid-frontend:local
+    container_name: livebid-frontend
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "80:80"
+    depends_on:
+      livebid-gateway:
+        condition: service_healthy
+    mem_limit: 64m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/index.html"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  # =========================================================================
+  # 观测栈（profile observe，按需启 —— 节俭版不常驻）
+  # 服务名必须叫 prometheus / grafana / tempo / loki：provisioning 数据源与
+  # OTLP 端点（http://tempo:4318、http://loki:3100）都按这些服务名解析。
+  # =========================================================================
+  prometheus:
+    image: docker.m.daocloud.io/prom/prometheus:latest
+    container_name: livebid-prometheus
+    profiles: ["observe"]
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/observe/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    mem_limit: 320m
+
+  grafana:
+    image: docker.m.daocloud.io/grafana/grafana:latest
+    container_name: livebid-grafana
+    profiles: ["observe"]
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./infra/observe/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/observe/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    mem_limit: 512m
+
+  tempo:
+    image: docker.m.daocloud.io/grafana/tempo:latest
+    container_name: livebid-tempo
+    profiles: ["observe"]
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["--config.file=/etc/tempo/tempo.yml"]
+    ports:
+      - "3200:3200"
+      - "4318:4318"
+    volumes:
+      - ./infra/observe/tempo/tempo.yml:/etc/tempo/tempo.yml:ro
+      - tempo-data:/var/tempo
+    mem_limit: 320m
+
+  loki:
+    image: docker.m.daocloud.io/grafana/loki:latest
+    container_name: livebid-loki
+    profiles: ["observe"]
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["--config.file=/etc/loki/loki.yml"]
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./infra/observe/loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki-data:/loki
+    mem_limit: 320m
+
+  # =========================================================================
+  # 直播媒体服务器（profile media，可选 —— 不启也不影响除直播推流外的冒烟）
+  # =========================================================================
+  mediamtx:
+    image: docker.m.daocloud.io/bluenviron/mediamtx:latest
+    container_name: livebid-mediamtx-compose
+    profiles: ["media"]
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:8889:8889"
+      - "127.0.0.1:8189:8189/udp"
+      - "127.0.0.1:9997:9997"
+    volumes:
+      - ./infra/mediamtx/mediamtx.yml:/mediamtx.yml:ro
+    mem_limit: 128m
+
+volumes:
+  grafana-data:
+  tempo-data:
+  loki-data:

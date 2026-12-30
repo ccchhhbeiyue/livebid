@@ -54,6 +54,9 @@ public class GatewayAuthWebFilter implements WebFilter {
      * 与原 livebid-user 的 JwtAuthFilter 逐条一致（阶段4 整体搬到网关）：
      *   POST /users、/users/login  认证入口本身，要令牌就死锁了；
      *   /actuator/health           探活（编排系统的健康检查不带令牌）；
+     *   GET /actuator/prometheus   阶段5-1：Prometheus 抓取网关自身指标（直抓 8080 端口，
+     *                              抓取端无法携带用户令牌）；仅放行 GET 且只读，
+     *                              /actuator/metrics 等其余端点仍由下方 ROLE_RULES 要求运营角色；
      *   /v3/api-docs/**、/swagger-ui/**  开发期文档，prod 下端点本身已 404；
      *   GET /users/v3/api-docs     user 服务自己的文档（阶段4：网关把 /v3/api-docs
      *                              路由给 auction，user 的文档挂在 /users 前缀下由本服务提供）；
@@ -68,6 +71,7 @@ public class GatewayAuthWebFilter implements WebFilter {
             new OpenRule("POST", "/users"),
             new OpenRule("POST", "/users/login"),
             new OpenRule(null, "/actuator/health"),
+            new OpenRule("GET", "/actuator/prometheus"),
             new OpenRule("GET", "/v3/api-docs/**"),
             new OpenRule("GET", "/users/v3/api-docs"),
             new OpenRule(null, "/swagger-ui/**"),

@@ -3,6 +3,9 @@ package com.chaos.livebid.mq;
 import com.chaos.livebid.api.PlatformBidResultCommand;
 import com.chaos.livebid.api.PlatformSyncApi;
 import com.chaos.livebid.api.PlatformSyncMessage;
+import io.micrometer.tracing.Span;
+import io.micrometer.tracing.TraceContext;
+import io.micrometer.tracing.Tracer;
 import lombok.extern.slf4j.Slf4j;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -32,12 +35,15 @@ public class PlatformSyncMqPublisher implements PlatformSyncApi {
     private final RocketMqProducer producer;
     private final String topic;
     private final JsonMapper jsonMapper;
+    /** 阶段5-2：链路追踪（可为 null：未接入 tracing 时不产生发送 span，消息也不带 trace 属性） */
+    private final Tracer tracer;
     private final ExecutorService executor;
 
-    public PlatformSyncMqPublisher(RocketMqProducer producer, String topic, JsonMapper jsonMapper) {
+    public PlatformSyncMqPublisher(RocketMqProducer producer, String topic, JsonMapper jsonMapper, Tracer tracer) {
         this.producer = producer;
         this.topic = topic;
         this.jsonMapper = jsonMapper;
+        this.tracer = tracer;
         this.executor = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "platform-sync-publisher");
             thread.setDaemon(true);
@@ -74,14 +80,27 @@ public class PlatformSyncMqPublisher implements PlatformSyncApi {
      * 调用线程只做 executor.execute 入队（O(1) 不阻塞），异常全部在任务壳里吞掉。
      */
     private void publish(String action, PlatformSyncMessage message) {
+        // 阶段5-2：在调用线程捕获当前 trace 上下文 —— 进入单线程 executor 后当前上下文为空，
+        // 不在这里捕获的话，MQ 发送 span 会与触发它的 HTTP 请求断成两条链路。
+        TraceContext parent = tracer != null ? tracer.currentTraceContext().context() : null;
         try {
             executor.execute(() -> {
-                try {
-                    String json = jsonMapper.writeValueAsString(message);
-                    producer.send(topic, json);
-                } catch (Exception e) {
-                    log.warn("平台同步消息发送失败（不影响业务主链路）{} type={} 原因={}",
-                            action, message.type(), e.getMessage());
+                Span span = startPublishSpan(parent, message.type());
+                try (Tracer.SpanInScope ignored = (tracer != null && span != null) ? tracer.withSpan(span) : null) {
+                    try {
+                        String json = jsonMapper.writeValueAsString(message);
+                        producer.send(topic, json);
+                    } catch (Exception e) {
+                        if (span != null) {
+                            span.error(e);
+                        }
+                        log.warn("平台同步消息发送失败（不影响业务主链路）{} type={} 原因={}",
+                                action, message.type(), e.getMessage());
+                    }
+                } finally {
+                    if (span != null) {
+                        span.end();
+                    }
                 }
             });
         } catch (Exception e) {
@@ -89,6 +108,23 @@ public class PlatformSyncMqPublisher implements PlatformSyncApi {
             log.warn("平台同步消息提交被拒绝 {} type={} 原因={}",
                     action, message.type(), e.getMessage());
         }
+    }
+
+    /**
+     * 阶段5-2：创建「发送」span。父上下文来自调用线程捕获值；捕获不到时自建一条根 span
+     * （如落锤调度器线程触发发送），保证「发送 → 消费」至少串成同一条链路。
+     */
+    private Span startPublishSpan(TraceContext parent, String messageType) {
+        if (tracer == null) {
+            return null;
+        }
+        Span.Builder builder = parent != null ? tracer.spanBuilder().setParent(parent) : tracer.spanBuilder();
+        return builder.name(topic + " publish")
+                .tag("messaging.system", "rocketmq")
+                .tag("messaging.destination.name", topic)
+                .tag("messaging.operation", "publish")
+                .tag("livebid.platform.sync.type", messageType == null ? "unknown" : messageType)
+                .start();
     }
 
     /** 关闭发布线程（容器关闭时调用，由 MqConfig 的 @Bean(destroyMethod = "shutdown") 触发） */

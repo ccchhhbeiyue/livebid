@@ -25,6 +25,8 @@ import com.chaos.livebid.auction.service.BidService;
 import com.chaos.livebid.auction.util.MoneyUtils;
 import com.chaos.livebid.common.api.CommonResultCode;
 import com.chaos.livebid.common.exception.BusinessException;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -33,6 +35,7 @@ import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 出价编排实现（b2~b6）。
@@ -99,6 +102,8 @@ public class BidServiceImpl implements BidService {
     private final RoomEventPublisher roomEventPublisher;
     private final AuctionRuleProperties ruleProperties;
     private final Clock clock;
+    private final MeterRegistry meterRegistry;
+    private final Timer bidDurationTimer;
 
     public BidServiceImpl(AuctionGoodsMapper auctionGoodsMapper,
                           CurrentUserApi currentUserApi,
@@ -108,7 +113,8 @@ public class BidServiceImpl implements BidService {
                           BidRankService bidRankService,
                           RoomEventPublisher roomEventPublisher,
                           AuctionRuleProperties ruleProperties,
-                          Clock clock) {
+                          Clock clock,
+                          MeterRegistry meterRegistry) {
         this.auctionGoodsMapper = auctionGoodsMapper;
         this.currentUserApi = currentUserApi;
         this.bidIdempotencyGuard = bidIdempotencyGuard;
@@ -118,10 +124,15 @@ public class BidServiceImpl implements BidService {
         this.roomEventPublisher = roomEventPublisher;
         this.ruleProperties = ruleProperties;
         this.clock = clock;
+        this.meterRegistry = meterRegistry;
+        this.bidDurationTimer = Timer.builder("livebid.bid.duration")
+                .description("出价处理耗时（从进入 service 到落库/拒绝返回）")
+                .register(meterRegistry);
     }
 
     @Override
     public BidResultVO bid(Long goodsId, BidRequest request) {
+        long startNanos = System.nanoTime();
         if (goodsId == null) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST, "goodsId 不能为空");
         }
@@ -145,6 +156,7 @@ public class BidServiceImpl implements BidService {
         // 幂等第一道防线（快）：SETNX 秒拒重复 requestId，必须在 FCALL 推进热态之前——
         // 否则重复请求会先把价格/次数错误抬高，再被 DB 唯一键拦下时热态已脏。
         if (!bidIdempotencyGuard.tryAcquire(request.getRequestId())) {
+            countRejected("DUPLICATE");
             throw new BusinessException(AuctionResultCode.BID_DUPLICATE);
         }
 
@@ -154,6 +166,9 @@ public class BidServiceImpl implements BidService {
             // 被拒也落库（b4）：先写 status=0 的流水供分析，再抛业务拒绝异常。
             // 被拒流水只是分析数据，写失败不影响「拒绝」这个结论（见 recordRejected）。
             RejectDecision decision = decideReject(outcome, goodsId);
+            // 阶段5-1 指标：被拒计数按归因原因打标（PRICE_TOO_LOW / STATUS_NOT_ALLOW / ENDED）
+            countRejected(BidRejectReason.fromLuaCode(decision.code()).name());
+            bidDurationTimer.record(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
             recordRejected(goodsId, goods.getRoomId(), user.userId(), request, decision);
             throw rejectException(decision.code(), outcome);
         }
@@ -178,8 +193,15 @@ public class BidServiceImpl implements BidService {
             // 记 WARN 供对账，被误抬的热态可由 bid_record 重放校正（见 BidRecord.prevPrice 注释）。
             log.warn("出价幂等 DB 兜底命中：requestId={} 已存在，拒绝重复出价 goodsId={}, userId={}",
                     request.getRequestId(), goodsId, user.userId());
+            countRejected("DUPLICATE");
             throw new BusinessException(AuctionResultCode.BID_DUPLICATE);
         }
+
+        // 阶段5-1 指标：被接受计数 + 处理耗时（拒绝/重复路径已分别在各自分支计数）。
+        // 注意：与 countRejected 使用同一组标签键（result + reason），否则 Prometheus 注册表
+        // 会因同名计数器标签集不一致而丢弃后者（reason 固定为 none）
+        meterRegistry.counter("livebid.bid.requests", "result", "accepted", "reason", "none").increment();
+        bidDurationTimer.record(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
 
         log.info("出价成功 goodsId={}, userId={}, prev={}分, new={}分, 累计={}次",
                 goodsId, user.userId(), outcome.prevPriceFen(), outcome.newPriceFen(), outcome.count());
@@ -237,6 +259,11 @@ public class BidServiceImpl implements BidService {
                 snapshot.quietMillis(),
                 snapshot.confirmMillis(),
                 nowMillis);
+    }
+
+    /** 阶段5-1 指标：被拒出价计数（result=rejected + reason 标签） */
+    private void countRejected(String reason) {
+        meterRegistry.counter("livebid.bid.requests", "result", "rejected", "reason", reason).increment();
     }
 
     /**

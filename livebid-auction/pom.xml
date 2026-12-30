@@ -148,6 +148,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
+        <!-- 阶段5-1：/actuator/prometheus 指标导出（Prometheus 文本抓取格式），版本由 Boot BOM 的 micrometer 托管 -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
         <!-- Feign 按服务名（livebid-room 等）路由依赖客户端负载均衡 -->
         <dependency>
             <groupId>org.springframework.cloud</groupId>

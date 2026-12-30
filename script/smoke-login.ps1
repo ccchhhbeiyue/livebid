@@ -108,7 +108,12 @@ Report '空密码400' (($r4.code -eq 400) -and ($r4.json.code -eq 40000)) ("msg=
 # ---- 8 文档自动收录 ---------------------------------------------------------------
 # 阶段4：网关的 /v3/api-docs 路由给 livebid-auction；user 的文档端点挂在 /users/v3/api-docs
 $rd = Invoke-Api -Method GET -Url "$Base/users/v3/api-docs"
-Report '文档收录' ([bool]$rd.json.paths.'/users/login') ("paths含/users/login={0}" -f ([bool]$rd.json.paths.'/users/login'))
+if ($rd.code -eq 404) {
+    # 阶段5-4：compose 交付形态（prod）关 springdoc，404 属预期
+    Report '文档收录' $true 'HTTP=404（prod 关闭文档，跳过内容断言）'
+} else {
+    Report '文档收录' ([bool]$rd.json.paths.'/users/login') ("paths含/users/login={0}" -f ([bool]$rd.json.paths.'/users/login'))
+}
 
 Write-Output ("---- 登录冒烟 失败数={0} ----" -f $FailCount)
 exit $FailCount

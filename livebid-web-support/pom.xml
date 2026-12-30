@@ -45,6 +45,45 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot</artifactId>
         </dependency>
+        <!-- 阶段5-3：OtlpLoggingConfig 里的 @ConditionalOnProperty（运行期各服务 starter 本来就带 autoconfigure） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-autoconfigure</artifactId>
+        </dependency>
+
+        <!--
+          阶段5-2：链路追踪（Micrometer Tracing + OpenTelemetry 桥 + OTLP HTTP 导出）。
+          7 个 MVC 业务服务都依赖本模块，加在这里即全部接入；
+          只引入 tracing 相关模块，不引 OTLP 指标注册表（指标仍走各服务的 Prometheus 端点）。
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-micrometer-tracing-opentelemetry</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-tracing-bridge-otel</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-exporter-otlp</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <!--
+          阶段5-3：logback 日志 → OTLP 直推 Loki（不引 Promtail 采集器，一个容器搞定）。
+          logback-spring.xml 里的 OpenTelemetryAppender 与 OtlpLoggingConfig 都来自本依赖；
+          版本由根 pom 的 dependencyManagement 统一管理（与 opentelemetry.version 配套）。
+        -->
+        <dependency>
+            <groupId>io.opentelemetry.instrumentation</groupId>
+            <artifactId>opentelemetry-logback-appender-1.0</artifactId>
+        </dependency>
+        <!-- 阶段5-3：OpenTelemetryAppender 要操作 logback 的 LoggerContext（运行期各服务 starter 本来就带 logback） -->
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+        </dependency>
 
         <!-- 过滤器签名里的 HttpServletRequest / HttpServletResponse；运行期由各服务的 Tomcat 提供 -->
         <dependency>

@@ -136,6 +136,13 @@
     </appender>
 
     <!--
+      【阶段5-4】FILE 与 ERROR_FILE 只在 !prod 定义：prod 只打 stdout（见下方
+      springProfile 分工），若定义了却无 root 引用，logback 启动会打
+      WARN「Appender named [FILE] not referenced」噪音。
+    -->
+    <springProfile name="!prod">
+
+    <!--
       主日志文件。SizeAndTimeBasedRollingPolicy 同时按天和按大小切分：
       只按天切，某天日志暴涨会写出一个几 GB 的单文件，打开都困难；
       只按大小切，归档文件名里没有日期，无法按时间定位。
@@ -208,6 +215,7 @@
             <charset>UTF-8</charset>
         </encoder>
     </appender>
+    </springProfile>
 
     <!--
       【为什么 root level 写 INFO 而不是 DEBUG】
@@ -216,10 +224,11 @@
       真正的级别由 application.yml 的 logging.level.root 决定，
       Boot 会在本文件加载之后覆盖它。两处不一致时以 yml 为准。
 
-      【prod 关掉控制台输出】
-      容器环境下 stdout 会被采集器（Loki / Filebeat 等）收走，
-      同时写文件又写 stdout 等于同一份日志存两遍、付两遍存储费。
-      本项目阶段5 才上 Docker Compose，现在先把开关做好。
+      【prod 与 !prod 的分工（阶段5-4 容器化后翻转）】
+      prod（容器形态）：只打 stdout。容器可写层的文件随容器重建即丢，
+      stdout 由 `docker logs` 或日志采集承担；OTLP 直推 Loki（OTLP_LOGS_ENABLED=true）
+      走的是另挂的 OpenTelemetryAppender，与本块无关。同时写文件+stdout 等于同一份日志存两遍。
+      !prod（本地开发）：stdout + 文件 + ERROR 独立文件三路都写。
 
       【<springProfile name="!prod"> 的取值来源】
       读的是 SPRING_PROFILES_ACTIVE 环境变量或 - -spring.profiles.active 参数。
@@ -236,8 +245,7 @@
 
     <springProfile name="prod">
         <root level="INFO">
-            <appender-ref ref="FILE"/>
-            <appender-ref ref="ERROR_FILE"/>
+            <appender-ref ref="CONSOLE"/>
         </root>
     </springProfile>
 

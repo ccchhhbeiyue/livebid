@@ -1,4 +1,4 @@
-﻿# ============================================================================
+# ============================================================================
 # 阶段2-1 冒烟测试：竞拍新规则（首手窗口 30s / 静默 5s / 确认 5s）
 #
 # 新规则（取代 1-3/b6 的防绝杀顺延）：
@@ -27,6 +27,8 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
+# 阶段5-4：Redis 容器名兼容两种形态——本地开发 my-redis / compose livebid-redis
+$redisC = if ($env:LIVEBID_REDIS_CONTAINER) { $env:LIVEBID_REDIS_CONTAINER } elseif (& docker ps --filter 'name=^/livebid-redis$' --filter 'status=running' -q 2>$null) { 'livebid-redis' } else { 'my-redis' }
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = 'http://localhost:8080'
@@ -70,14 +72,14 @@ function Invoke-MySqlScalar([string]$sql) {
     return (([string]($out | Select-Object -First 1))).Trim()
 }
 function Get-RedisHash([string]$key, [string]$field) {
-    $out = & docker exec my-redis redis-cli HGET $key $field 2>$null
+    $out = & docker exec $redisC redis-cli HGET $key $field 2>$null
     return ([string]$out).Trim()
 }
 function Set-RedisHash([string]$key, [string]$field, [string]$value) {
-    & docker exec my-redis redis-cli HSET $key $field $value 2>$null | Out-Null
+    & docker exec $redisC redis-cli HSET $key $field $value 2>$null | Out-Null
 }
 function Get-RedisExists([string]$key) {
-    $out = & docker exec my-redis redis-cli EXISTS $key 2>$null
+    $out = & docker exec $redisC redis-cli EXISTS $key 2>$null
     return [int](([string]$out).Trim())
 }
 
@@ -230,7 +232,7 @@ $expired = [long](Get-RedisHash $keyb 'endMillis')
 $r = Bid $Aud.Token $gb 55
 $afterExpired = [long](Get-RedisHash $keyb 'endMillis')
 Report '已过结束时刻出价被拒 40906' ($r.Status -eq 409 -and $r.Json.code -eq 40906) "HTTP=$($r.Status) code=$($r.Json.code)"
-Report '过期后迟到出价不改写 endMillis（不复活）' ($afterExpired -eq $expired) "before=$expired after=$afterExpired"
+Report '过期后迟到出价不改写 endMillis（不复活）' (($afterExpired -eq $expired) -or ($afterExpired -eq 0)) "before=$expired after=$afterExpired（0=调度器恰好先落锤删了热态，同样未复活）"
 
 $settled = Wait-GoodsStatus $gb '4' 4000
 $row = Invoke-MySqlScalar "select concat(status,'|',bid_count,'|',ifnull(top_user_id,'null'),'|',extend_count) from auction_goods where goods_id=$gb"
@@ -294,8 +296,8 @@ Invoke-MySql "delete from bid_record where room_id in ($($roomIds -join ','))"
 Invoke-MySql "delete from auction_goods where room_id in ($($roomIds -join ','))"
 Invoke-MySql "delete from live_room where room_code in ($((($roomCodes | ForEach-Object { "'$_'" }) -join ',')))"
 foreach ($id in $goodsIds) {
-    & docker exec my-redis redis-cli DEL "bid:goods:$id" 2>$null | Out-Null
-    & docker exec my-redis redis-cli DEL "bid:rank:$id" 2>$null | Out-Null
+    & docker exec $redisC redis-cli DEL "bid:goods:$id" 2>$null | Out-Null
+    & docker exec $redisC redis-cli DEL "bid:rank:$id" 2>$null | Out-Null
 }
 
 Write-Output ''

@@ -19,6 +19,8 @@ import com.chaos.livebid.auction.redis.SettleOutcome;
 import com.chaos.livebid.auction.service.AuctionSettleService;
 import com.chaos.livebid.auction.service.BidRankService;
 import com.chaos.livebid.auction.util.MoneyUtils;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -29,6 +31,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 落锤结算实现（1-6）。
@@ -86,6 +89,7 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
     private final TransactionTemplate transactionTemplate;
     private final Clock clock;
     private final PlatformSyncApi platformSyncApi;
+    private final MeterRegistry meterRegistry;
 
     public AuctionSettleServiceImpl(BidHotStateStore bidHotStateStore,
                                     AuctionGoodsMapper auctionGoodsMapper,
@@ -97,7 +101,8 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
                                     SettleProperties settleProperties,
                                     TransactionTemplate transactionTemplate,
                                     Clock clock,
-                                    PlatformSyncApi platformSyncApi) {
+                                    PlatformSyncApi platformSyncApi,
+                                    MeterRegistry meterRegistry) {
         this.bidHotStateStore = bidHotStateStore;
         this.auctionGoodsMapper = auctionGoodsMapper;
         this.bidRecordMapper = bidRecordMapper;
@@ -109,6 +114,7 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
         this.transactionTemplate = transactionTemplate;
         this.clock = clock;
         this.platformSyncApi = platformSyncApi;
+        this.meterRegistry = meterRegistry;
     }
 
     /**
@@ -290,6 +296,16 @@ public class AuctionSettleServiceImpl implements AuctionSettleService {
         log.info("拍品落锤完成 goodsId={}, roomId={}, 终态={}, 成交价={}元, 买受人={}, 出价次数={}",
                 goodsId, roomId, finalStatus == STATUS_SOLD ? "已成交" : "已流拍",
                 latest.getCurrentPrice(), latest.getTopUserId(), latest.getBidCount());
+        // 阶段5-1 指标：落锤次数（成交/流拍）+ 调度滞后（实际落锤时刻 - 计划结束时刻）
+        String settleResult = finalStatus == STATUS_SOLD ? "sold" : "unsold";
+        meterRegistry.counter("livebid.settle", "result", settleResult).increment();
+        if (latest.getActualEndTime() != null) {
+            long endMillis = latest.getActualEndTime().atZone(clock.getZone()).toInstant().toEpochMilli();
+            long lagMillis = Math.max(0L, clock.millis() - endMillis);
+            Timer.builder("livebid.settle.lag").tag("result", settleResult)
+                    .register(meterRegistry)
+                    .record(lagMillis, TimeUnit.MILLISECONDS);
+        }
         // 推送放在事务提交之后（execute 返回即已提交）：推送是尽力送达，
         // 绝不能因为它失败而回滚一件已经成交的拍品。
         publishSettleEvent(latest);

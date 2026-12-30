@@ -2,6 +2,8 @@
 
 一个基于 **Spring Boot 4 + Java 21** 的直播竞拍后端，**微服务架构**（阶段 4）：Spring Cloud Gateway 统一入口，Nacos 注册发现，OpenFeign 服务间调用，RocketMQ 平台同步事件；8 个可独立启动的服务进程。
 
+配套：Vue 3 前端、MediaMTX（WebRTC 直播推拉流）、Prometheus / Grafana / Tempo / Loki 观测栈，以及 Docker Compose 一键容器化交付（`prod` profile 默认生效）。
+
 ## 技术栈
 
 | 类别 | 选型 |
@@ -16,6 +18,9 @@
 | 连接池 | HikariCP |
 | 接口文档 | springdoc 3.0.3（auction：`/v3/api-docs`；user：`/users/v3/api-docs`） |
 | 构建 | Maven（多模块 Reactor） |
+| 直播推拉流 | MediaMTX（WebRTC：WHIP 推流 / WHEP 拉流） |
+| 可观测性 | Micrometer（指标 → Prometheus）、Micrometer Tracing + OpenTelemetry（链路 → Tempo）、OTLP 日志直推 Loki、Grafana 总览面板 |
+| 部署 | Docker Compose（`observe` / `media` profile 按需）、Nginx 前端镜像 |
 | 其他 | Lombok、Jakarta Validation |
 
 ## 模块结构
@@ -56,9 +61,9 @@ livebid
 
 鉴权约定：
 
-- 除白名单（注册/登录、只读 `GET /goods` / `GET /rooms`、`/actuator/health`、`/ws/**`、`/v3/api-docs/**`、`/users/v3/api-docs`、`GET /uploads/**`、`POST /platform/callbacks/**` 等）外，一律需要 `Authorization: Bearer <JWT>`。
+- 除白名单（注册/登录、只读 `GET /goods` / `GET /goods/**` / `GET /rooms` / `GET /rooms/**`、`/actuator/health`、`GET /actuator/prometheus`、`GET /ws/**`、`GET /v3/api-docs/**`、`GET /users/v3/api-docs`、`/swagger-ui/**`、`GET /uploads/**`、`POST /platform/callbacks/**`）外，一律需要 `Authorization: Bearer <JWT>`。
 - 网关验签后注入 `X-User-Id` / `X-User-Role` 转发给业务服务；进入网关时先剥离客户端伪造的同名可信头。
-- `/actuator/**`（health 除外）需运营角色（role=2）。
+- `/actuator/**` 除匿名 `health` 与只读 `GET /actuator/prometheus` 外需运营角色（role=2）。
 - 服务间 Feign 调用走 `/internal/**`，须带 `X-Internal-Token`（服务侧 `InternalTokenFilter` 校验）。
 
 ## 快速开始
@@ -66,7 +71,7 @@ livebid
 ### 前置条件
 
 - JDK 21+
-- Maven 3.9+（也可直接用仓库自带的 `mvnw`）
+- Maven 3.9+（全局 `mvn`；仓库未带 `mvnw` 可执行脚本）
 - MySQL 8，创建数据库：
 
 ```sql
@@ -76,6 +81,7 @@ CREATE DATABASE live_bid DEFAULT CHARACTER SET utf8mb4;
 - 基础设施容器（Docker）：Nacos（8848/9848）、RocketMQ NameServer（9876）与 Broker（10909/10911）、Redis（6379）、MediaMTX（8889，可选）
   - RocketMQ 需要存在 topic `LIVEBID_PLATFORM_SYNC`（读写队列数均为 1）
   - 本机容器名：`my-nacos`、`my-rocketmq-namesrv`、`my-rocketmq-broker`、`my-redis`、`livebid-mediamtx`
+  - MediaMTX 启停：`powershell -NoProfile -ExecutionPolicy Bypass -File script\mediamtx.ps1 up|down|status`（WHIP/WHEP 8889、ICE 8189/udp、控制 API 9997）；容器 `Up` 后请确认 `docker ps` 的 `Ports` 列出现 8889 映射——映射丢失时开播会报「推流异常」，用 `down` 再 `up` 重建
 
 ### 配置环境变量
 
@@ -93,7 +99,7 @@ CREATE DATABASE live_bid DEFAULT CHARACTER SET utf8mb4;
 ### 构建与启动
 
 ```powershell
-.\mvnw clean install -DskipTests
+mvn clean install -DskipTests
 powershell -NoProfile -ExecutionPolicy Bypass -File _start.ps1   # 启动全部 8 个服务
 powershell -NoProfile -ExecutionPolicy Bypass -File _stop.ps1    # 按端口 8080-8087 停止
 ```
@@ -115,7 +121,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File _stop.ps1    # 按端口 808
 | 订单 | `GET /orders`、`GET /orders/{orderId}`、`POST /orders/{orderId}/pay`、`POST /orders/{orderId}/cancel` | 我的订单分页、详情、支付、取消 |
 | 平台 | `POST /platform/callbacks/simulated`、`GET /platform/simulated/rooms/{roomCode}`、`GET /platform/simulated/goods/{goodsId}/result` | 模拟平台回调（HMAC 验签，白名单）、诊断查询（需登录） |
 | 文件 | `POST /files/upload`、`GET /uploads/**` | 上传图片/媒体，返回站内相对 URL；静态访问上传产物 |
-| WebSocket | `ws://localhost:8080/ws?roomId={roomId}` | 房间事件推送（连接确认 / 出价 / 落锤，含心跳 `ping`/`pong`） |
+| WebSocket | `ws://localhost:8080/ws/rooms/{roomId}` | 房间事件推送（连接确认 / 出价 / 落锤，含心跳 `ping`/`pong` 与时钟校准） |
 | 内部 | `/internal/**` | 仅服务间 Feign 调用（`X-Internal-Token`），网关不暴露 |
 
 统一返回体：
@@ -135,7 +141,71 @@ npm run dev      # http://localhost:5173，需网关 8080 已在运行
 npm run build    # vue-tsc --noEmit && vite build
 ```
 
+若 PowerShell 执行策略拦截 `npm.ps1`，改用 `npm.cmd install / run dev / run build`。
+
 Vite dev server 代理：`/api/*` → `http://localhost:8080/*`（去掉 `/api` 前缀）、`/ws` → `ws://localhost:8080`（`ws: true`）、`/uploads/*` → `http://localhost:8080/uploads/*`。
+
+## 部署（Docker Compose）
+
+阶段 5-4：整套系统一键容器化交付（交付形态；本地 `_start.ps1` 开发形态保持不变。注意两套都占用 8080，切换前先停掉另一套）。
+
+### 前置条件
+
+- 宿主机已 `mvn package` 产出 8 个可执行 jar；前端已 `npm run build` 产出 `frontend/dist`（镜像直接 COPY 产物，不重复编译，离线可构建）
+- 宿主机 MySQL 8 在跑（【节俭版】不另起 MySQL 容器，容器经 `host.docker.internal:3306` 访问），并建容器专用账号（只授权 `live_bid.*`，与本地开发 root 互不影响）：
+
+```sql
+CREATE USER IF NOT EXISTS 'livebid'@'%' IDENTIFIED BY '<DB_PASSWORD>';
+GRANT ALL PRIVILEGES ON live_bid.* TO 'livebid'@'%';
+FLUSH PRIVILEGES;
+```
+
+- 复制 `.env.example` 为 `.env` 并填真实凭证（`.env` 已被 `.gitignore` 忽略，真凭证不入库）
+
+### 常用命令
+
+```powershell
+docker compose up -d --build             # 中间件(redis/nacos/rocketmq) + 8 服务 + 前端 Nginx
+docker compose --profile observe up -d   # 追加观测栈 Prometheus/Grafana/Tempo/Loki（9090/3000/3200/3100）
+docker compose --profile media up -d     # 追加 MediaMTX 直播流服务器（容器 livebid-mediamtx-compose，8889/8189udp/9997，可选）
+docker compose down                      # 停并删容器/网络（命名卷保留）
+```
+
+- 后端镜像共用根 `Dockerfile`（`eclipse-temurin:21-jre` + Boot 4 `tools extract --layers` 分层，`JAR_FILE` 由 compose 的 build-args 传入，非 root 运行）；前端 `frontend/Dockerfile`（nginx:alpine + `frontend/nginx.conf` 反代）
+- 入口：前端 `http://localhost/`（Nginx 静态页 + `/api`、`/ws`、`/uploads` 反代网关）；网关 `http://localhost:8080`。只有网关与前端 80 映射到宿主机，其余 7 个业务服务仅在 compose 网络内（Prometheus 按服务名抓取）
+- 数据库：空库起 MySQL 时由 `livebid-user` 的 Flyway 自动建表；`livebid-user` 健康后其余服务才启动（compose `depends_on: condition: service_healthy`）
+- profile：`SPRING_PROFILES_ACTIVE` 默认 `prod`——关 springdoc 文档（`/v3/api-docs` 404 属预期）、health 不透出组件详情、日志只打 stdout（`docker compose logs -f livebid-user` 查看；默认开发形态仍写 `logs\livebid-<svc>.log`）
+- OTLP 开关：`OTLP_TRACING_ENABLED` / `OTLP_LOGS_ENABLED` 默认 false；起 observe profile 验证观测时在 shell 里置 true 再 `up`（compose 检测 env 变化会重建服务；端点固定指向 `http://tempo:4318/v1/traces` 与 `http://loki:3100/otlp/v1/logs`）
+- 冒烟脚本对两种形态通用：全部打 `http://localhost:8080`；读取 Redis 的脚本自动探测容器名（`livebid-redis` / `my-redis`，可用 `LIVEBID_REDIS_CONTAINER` 覆盖）
+- 观测配置差异：`infra/observe/prometheus/prometheus.yml` 的 8 个 target 已改为 compose 服务名（如 `livebid-user:8081`），由 observe profile 内的 Prometheus 抓取；本地 `_start.ps1` 形态不再使用这份 target（本地做观测验证可临时改回 `host.docker.internal:<端口>`）
+- 内存（节俭版）：每服务 `-Xmx` 160m~192m + `mem_limit` 384m/448m；中间件 Nacos 1024m / RocketMQ Broker 768m / NameServer 448m / Redis 128m；MySQL 用宿主进程不占容器内存
+- 停止时注意：`docker compose down` 默认只删默认 profile 的容器，带 `--profile observe/media` 启过的需 `docker compose --profile observe --profile media down` 才会全部清理
+
+## 可观测性（指标、链路追踪与日志）
+
+阶段 5-1：8 个服务均接入 Micrometer + Prometheus 端点（`/actuator/prometheus`）。Prometheus 直抓各服务端口（网关仅放行匿名 `GET /actuator/prometheus`，其余 `/actuator/**` 仍要求运营角色）。
+
+- 出价：`livebid_bid_requests_total{result=accepted|rejected, reason=...}`、`livebid_bid_duration_seconds`（直方图）
+- 落锤：`livebid_settle_total{result=sold|unsold}`、`livebid_settle_lag_seconds`（直方图，调度滞后）
+- WebSocket：`livebid_ws_sessions`（在线连接数）、`livebid_ws_rooms`（活跃房间数）
+- MQ：`livebid_mq_publish_total{topic,result}`、`livebid_mq_publish_duration_seconds`、`livebid_mq_consume_total{topic,group,result}`、`livebid_mq_consumer_lag{topic,group}`（消费堆积）
+- HTTP / Feign：`http_server_requests_seconds`、`http_client_requests_seconds{clientName,...}`（`feign-micrometer`），以及 JVM / HikariCP 默认指标
+- 观测配置：`infra/observe/prometheus/prometheus.yml`（8 个 target）、`infra/observe/grafana/provisioning/`（数据源）、`infra/observe/grafana/dashboards/livebid-overview.json`（23 面板总览，含 Tempo 最近链路表）
+
+阶段 5-2：接入 Micrometer Tracing + OpenTelemetry 桥，OTLP HTTP 导出到 Tempo（`infra/observe/tempo/tempo.yml`），Grafana Tempo 数据源 uid=`tempo`。
+
+- 跨服务传播：Gateway 自动透传 W3C `traceparent` → Feign `RequestInterceptor` 注入请求头（auction → user/room 等）→ RocketMQ 消息属性携带 trace 上下文（`<topic> publish` 与 `<topic> process` span 父子相接，覆盖 room/auction → platform）
+- 日志关联：每行日志自动带 `[traceId-spanId]`（Boot 4 `%correlationId`，读 MDC），日志中 traceId 与 Tempo 里同一 trace 一一对应
+- 开关（节俭版）：本地观测栈不常驻，**默认关闭 OTLP 导出**（`OTLP_TRACING_ENABLED=false`，避免无 Tempo 时 error 日志刷 `Connection refused`）；验证链路或 5-4 compose 部署时设 `OTLP_TRACING_ENABLED=true`。`OTLP_TRACES_ENDPOINT` 默认 `http://localhost:4318/v1/traces`；`TRACING_SAMPLING_PROBABILITY` 默认 1.0（全量采样）。关闭导出不影响日志里的 traceId/spanId 与 traceparent 传播
+- 观测配置：`infra/observe/tempo/tempo.yml`（Tempo 3.0 单进程 + 本地存储 + OTLP HTTP 4318/查询 3200）、`infra/observe/grafana/provisioning/datasources/tempo.yml`（uid=`tempo`，含 tracesToMetrics 联动 Prometheus）
+
+阶段 5-3：集中日志——Boot 4 OTLP 日志直推 Loki（`/otlp/v1/logs`），**不引 Promtail/Alloy**（节俭版只加 Loki 一个容器，observe profile 按需启）；Grafana Loki 数据源 uid=`loki`。
+
+- 直推链路：`OtlpLoggingConfig`（web-support 7 个服务共用 + gateway 各一份）在 `OTLP_LOGS_ENABLED=true` 时程序化给 root logger 挂 `OpenTelemetryAppender` 并 `install(OpenTelemetry)`；默认关（false）不挂 appender，零开销、无 Loki 时不会刷导出错误
+- Loki 侧映射（Loki 3.x 默认，无需配）：资源属性 `service.name` → 索引标签 `service_name`（按服务过滤 `{service_name="livebid-auction"}`）；`trace_id`/`span_id`/`severity_text` 等 → 结构化元数据（`| trace_id="..."` 跨服务检索、`| severity_text="WARN"` 按级别过滤，不增加流基数）
+- Grafana 双向联动：Loki 数据源 `derivedFields`（label 取 `trace_id` → 一键跳 Tempo 看同一条链路）；Tempo `tracesToLogsV2`（span 详情按 trace_id 查 Loki）；注意 provisioning 里 `${__value.raw}` 要写 `$${__value.raw}`（`$` 会被当环境变量吃掉）
+- 开关：`OTLP_LOGS_ENABLED` 默认 false（与 5-2 追踪同策略）；`OTLP_LOGS_ENDPOINT` 默认 `http://localhost:3100/otlp/v1/logs`
+- 观测配置：`infra/observe/loki/loki.yml`（Loki 3.x 单进程 + 文件系统存储 + `allow_structured_metadata: true`）、`infra/observe/grafana/provisioning/datasources/loki.yml`（uid=`loki`，含 derivedFields）
 
 ## 开发进度
 
@@ -144,7 +214,8 @@ Vite dev server 代理：`/api/*` → `http://localhost:8080/*`（去掉 `/api` 
 - [x] 阶段 2：模拟器与并发压测（出价并发、排名并发、WebSocket 扇出与探测工具）
 - [x] 阶段 3：真实直播平台对接——统一时钟对齐（后端 + 前端）、`LivePlatformGateway` 防腐层（抖音适配器插槽）、模拟平台适配器（状态驱动 / HMAC 回调验签防重放幂等 / 直播竞拍联动）
 - [x] 阶段 4：微服务拆分——8 服务独立进程（Nacos 注册发现）、Gateway 统一鉴权与路由、OpenFeign 内部接口（`/internal/**` + 内部令牌）、RocketMQ 平台同步事件（`LIVEBID_PLATFORM_SYNC`）、25/25 冒烟脚本全绿
-- [ ] 阶段 5：可观测性与交付
+- [x] 阶段 5：可观测性与交付（5-1 指标接入、5-2 链路追踪、5-3 集中日志、5-4 容器化与 Docker Compose 交付）
+- [ ] 阶段 5 计划内收尾待做：5-5 告警 provisioning、5-6 门禁（后端 `mvn test` + 前端 `npm run build` + BOM 检查 + 冒烟回归）
 
 ## 项目约定
 

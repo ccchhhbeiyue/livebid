@@ -1,0 +1,26 @@
+# 阶段5-3：Grafana 数据源 provisioning —— Loki（集中日志），固定 uid=loki
+# 面板/Explore 按 uid=loki 引用；url 用容器网络别名 loki（临时验证网络与 5-4 compose 同名）
+apiVersion: 1
+
+datasources:
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    isDefault: false
+    editable: false
+    jsonData:
+      maxLines: 1000
+      # 日志 → 链路联动：把 OTLP 日志自带的 trace_id（Loki 结构化元数据）做成派生字段，
+      # 点一下直达 Tempo 看同一条链路（label 类型直接取元数据，不用正则扫日志正文）；
+      # 反向（span → Logs for this span）在 tempo.yml 的 tracesToLogsV2 里，两边要成对配
+      derivedFields:
+        - name: TraceID
+          matcherType: label
+          matcherRegex: trace_id
+          datasourceUid: tempo
+          # 注意 $$ 转义：provisioning 会把 ${...} 当环境变量展开吃成空串，$$ 才保留成字面 $，
+          # 最终 Grafana 里是 ${__value.raw}（取日志自带的 trace_id 值）
+          url: '$${__value.raw}'
+          urlDisplayLabel: '在 Tempo 查看链路'
